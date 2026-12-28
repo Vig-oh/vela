@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"vela/internal/bytecode"
 )
@@ -37,22 +38,23 @@ const (
 
 // Value is a tagged immutable runtime value in the Vela VM.
 type Value struct {
-	Kind    Kind
-	Int     int64
-	Float   float64
-	Bool    bool
-	Char    rune
-	Str     string
-	List    []Value
-	Map     *VMap
-	Ctor    *VCtor
-	Tuple   []Value
-	Closure *Closure
-	Builtin *BuiltinFn
-	Cont    *Continuation
-	Scope   *TaskScope
-	Task    *TaskHandle
-	Chan    *VChan
+	Kind        Kind
+	Int         int64
+	Float       float64
+	Bool        bool
+	Char        rune
+	Str         string
+	List        []Value
+	listClaimed *atomic.Int64 // tracks exclusively claimed append frontier for race-free O(1) amortized push
+	Map         *VMap
+	Ctor        *VCtor
+	Tuple       []Value
+	Closure     *Closure
+	Builtin     *BuiltinFn
+	Cont        *Continuation
+	Scope       *TaskScope
+	Task        *TaskHandle
+	Chan        *VChan
 }
 
 // Cell is a mutable slot wrapper allowing closures and handler arms to share lexical `let mut` bindings.
@@ -181,6 +183,11 @@ func BoolVal(b bool) Value           { return Value{Kind: KindBool, Bool: b} }
 func CharVal(r rune) Value           { return Value{Kind: KindChar, Char: r} }
 func StrVal(s string) Value          { return Value{Kind: KindString, Str: s} }
 func ListVal(xs []Value) Value       { return Value{Kind: KindList, List: xs} }
+func ListValWithCap(xs []Value) Value {
+	var frontier atomic.Int64
+	frontier.Store(int64(len(xs)))
+	return Value{Kind: KindList, List: xs, listClaimed: &frontier}
+}
 func MapVal(m *VMap) Value           { return Value{Kind: KindMap, Map: m} }
 func TupleVal(xs []Value) Value      { return Value{Kind: KindTuple, Tuple: xs} }
 func ClosureVal(c *Closure) Value    { return Value{Kind: KindClosure, Closure: c} }

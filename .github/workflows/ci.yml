@@ -37,8 +37,8 @@ jobs:
       - name: Differential VM vs C99 native parity tests
         run: make diff-test
 
-      - name: Native ASan & UBSan safety tests
-        run: ASAN_OPTIONS=detect_leaks=0 make asan-test
+      - name: Native ASan, LSan & UBSan safety tests
+        run: make asan-test
 
       - name: Validate VS Code extension
         run: |

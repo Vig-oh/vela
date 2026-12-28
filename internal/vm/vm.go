@@ -894,10 +894,20 @@ func (v *VM) callMethod(recv Value, method string, args []Value) (Value, bool, e
 		case "is_empty":
 			return BoolVal(len(recv.List) == 0), false, nil
 		case "push":
-			out := make([]Value, len(recv.List)+1)
+			n := len(recv.List)
+			if recv.listClaimed != nil && n < cap(recv.List) && recv.listClaimed.CompareAndSwap(int64(n), int64(n+1)) {
+				next := recv.List[:n+1]
+				next[n] = args[0]
+				return Value{Kind: KindList, List: next, listClaimed: recv.listClaimed}, false, nil
+			}
+			newCap := n * 2
+			if newCap < 8 {
+				newCap = 8
+			}
+			out := make([]Value, n+1, newCap)
 			copy(out, recv.List)
-			out[len(recv.List)] = args[0]
-			return ListVal(out), false, nil
+			out[n] = args[0]
+			return ListValWithCap(out), false, nil
 		case "pop":
 			if len(recv.List) == 0 {
 				return CtorVal("Option.None"), false, nil

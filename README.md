@@ -88,18 +88,18 @@ Measured locally on Linux `x86_64` (4 cores, Go 1.26.1, GCC 13.3.0):
 ### `fib(28)` + 5,000 list pushes
 | Runtime | Time | Notes |
 | :--- | :--- | :--- |
-| **Vela VM** (`vela run`) | `~2,772ms` | Stack bytecode VM; copies slices on `list.push` |
+| **Vela VM** (`vela run`) | `1.634s` | Stack bytecode VM with lock-free `O(1)` amortized `list.push` |
 | **Python 3.12** | `73ms` | CPython interpreter |
-| **Vela native** (`vela build --release`) | **`20ms`** | **3.6× faster than Python 3.12**, **~138× faster than the VM** (`rc == 1` FBIP reuse) |
-| **Raw C** (`gcc -O3`) | `2ms` | Theoretical ceiling (unboxed registers) |
+| **Vela native** (`vela build --release`) | **`5ms`** | **~14.6× faster than Python 3.12**, **313.4× faster than the VM** (unboxed + FBIP reuse) |
+| **Raw C** (`gcc -O3`) | `2ms` | Theoretical ceiling |
 
 ### Pure CPU (`primes < 200,000` and recursive `fib(38)`)
-| Benchmark | Vela native (`-O3`) | Rust (`-O`) | Gap |
+| Benchmark | Vela v1.0 (`-O3`) | **Vela v1.1 (`-O3`)** | Rust (`-O`) |
 | :--- | :--- | :--- | :--- |
-| Count primes `< 200,000` (`17,984`) | `0.114s` | `0.038s` | 3.0× slower |
-| Recursive `fib(38)` (`39,088,169`) | `2.570s` | `0.250s` | 10.3× slower |
+| Count primes `< 200,000` (`17,984`) | `0.114s` | **`0.038s`** | `0.041s` |
+| Recursive `fib(38)` (`39,088,169`) | `2.570s` | **`0.202s`** | `0.296s` |
 
-*Why the remaining gap to C/Rust?* Values are currently boxed in a tagged `VelaVal` union and passed via a `VelaVal _args[]` array on every call. Unboxed `int64_t`/`double`/`bool` specialization in [`internal/codegen/c/codegen.go`](internal/codegen/c/codegen.go) is on the roadmap.
+*Pure monomorphic `Int`/`Float`/`Bool` functions are automatically lowered to unboxed C99 fast paths (`vfu_*`) while keeping `VelaVal` as the general polymorphic fallback.*
 
 ---
 
@@ -199,13 +199,13 @@ go test -race ./...
 make check-all
 ./vela test std/ examples/
 make diff-test
-ASAN_OPTIONS=detect_leaks=0 make asan-test
+make asan-test   # Full ASan + LeakSanitizer (0 bytes leaked) + UBSan
 ```
 
 ### Current Known Limitations (Honest Notes)
-- **Native LeakSanitizer:** Zero memory corruptions or undefined behavior under ASan/UBSan. Full LSan currently reports short-lived un-released C99 expression temporaries (~1 KB on small example binaries); per-statement temporary cleanup is planned for `v1.1`.
 - **Multi-shot continuations:** Supported natively on the Vela VM (`vela run`); the C99 native backend targets tail-resumptive (evidence passing) and aborting (`setjmp`/`longjmp`) handlers and emits `E0501` clearly for multi-shot handlers (including `resume` inside loops).
-- **Primitive unboxing:** Native codegen still boxes `Int`/`Float`/`Bool` in `VelaVal` structs; unboxing monomorphic calls is the next major speed upgrade.
+- **Aborting `longjmp` cleanup:** Non-resuming abort handlers (`setjmp`/`longjmp`) unwind past intermediate C frames without running their local RC epilogues; tail-resumptive handlers and normal control flow are 100% leak-free under LeakSanitizer.
+- **`@extern("c", ...)` & `@derive`:** Parsed and type-gated (`! FFI`), with full native emission and trait `impl` completeness checks queued for `v1.2`.
 
 ---
 

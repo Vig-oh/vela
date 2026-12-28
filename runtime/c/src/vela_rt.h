@@ -26,7 +26,8 @@ typedef enum {
     VELA_CLOSURE,
     VELA_SCOPE,
     VELA_TASK,
-    VELA_CHAN
+    VELA_CHAN,
+    VELA_BOX
 } VelaKind;
 
 typedef struct VelaObj VelaObj;
@@ -39,6 +40,7 @@ typedef struct VelaClosure VelaClosure;
 typedef struct VelaScope VelaScope;
 typedef struct VelaTask VelaTask;
 typedef struct VelaChan VelaChan;
+typedef struct VelaBox VelaBox;
 
 typedef struct {
     VelaKind kind;
@@ -72,15 +74,26 @@ struct VelaList {
 };
 
 typedef struct {
-    VelaVal key;
-    VelaVal val;
+    VelaVal  key;
+    VelaVal  val;
+    uint64_t hash;
+    bool     alive;
 } VelaMapEntry;
 
 struct VelaMap {
     VelaObj       hdr;
-    size_t        len;
-    size_t        cap;
+    size_t        len;        /* live entries */
+    size_t        entry_len;  /* total slots used in entries[] (insertion order) */
+    size_t        cap;        /* allocated capacity of entries[] */
     VelaMapEntry *entries;
+    int64_t      *buckets;    /* 0 = empty, -1 = tombstone, >0 = index+1 in entries[] */
+    size_t        bucket_cap; /* power of 2 */
+    size_t        bucket_used;
+};
+
+struct VelaBox {
+    VelaObj hdr;
+    VelaVal val;
 };
 
 struct VelaCtor {
@@ -167,6 +180,9 @@ VelaVal vela_ctor_new(const char *tag, size_t arity, const char **field_names, c
 VelaVal vela_ctor_spread(const char *tag, VelaVal base, size_t n_updates, const char **names, const VelaVal *vals);
 VelaVal vela_tuple_new(size_t len, const VelaVal *items);
 VelaVal vela_closure_new(VelaFnPtr fn, size_t env_len, const VelaVal *env);
+VelaVal vela_box_new(VelaVal initial);
+VelaVal vela_box_get(VelaVal box);
+void    vela_box_set(VelaVal box, VelaVal val);
 
 /* --- Reference Counting & FBIP Reuse --- */
 VelaVal vela_retain(VelaVal v);

@@ -14,6 +14,8 @@ func TestNativeSanitizerClean(t *testing.T) {
 		file string
 	}{
 		{"json_tool_asan", "json_tool.vela"},
+		{"todo_effects_asan", "todo_effects.vela"},
+		{"concurrent_wordfreq_asan", "concurrent_wordfreq.vela"},
 		{"contracts_bank_asan", "contracts_bank.vela"},
 	}
 	for _, tc := range cases {

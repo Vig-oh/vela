@@ -66,6 +66,7 @@ func TestDifferentialParity(t *testing.T) {
 		file string
 	}{
 		{"json_tool", "json_tool.vela"},
+		{"todo_effects", "todo_effects.vela"},
 		{"concurrent_wordfreq", "concurrent_wordfreq.vela"},
 		{"contracts_bank", "contracts_bank.vela"},
 	}
