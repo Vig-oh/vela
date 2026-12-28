@@ -1,0 +1,46 @@
+/// Solves the 8-Queens puzzle using a custom multi-shot algebraic effect (`Choose`).
+/// Demonstrates Vela VM's deep delimited continuations: no manual backtracking stack!
+
+effect Choose:
+    fn pick(max: Int) -> Int
+    fn fail() -> Int
+
+fn safe(row: Int, col: Int, placed: List[Int]) -> Bool:
+    let mut r = 0
+    for c in placed:
+        let dr = row - r
+        let dc = col - c
+        if c == col || dr == dc || dr == -dc:
+            return false
+        r += 1
+    true
+
+fn queens(n: Int, row: Int, placed: List[Int]) -> List[Int] ! Choose:
+    if row == n:
+        return placed
+    let col = Choose.pick(n)
+    if !safe(row, col, placed):
+        let _ = Choose.fail()
+        return []
+    queens(n, row + 1, placed.push(col))
+
+fn solve_queens(n: Int) -> List[List[Int]]:
+    handle queens(n, 0, []):
+        Choose.pick(limit) =>
+            let mut acc: List[List[Int]] = []
+            let mut c = 0
+            while c < limit:
+                acc = acc.concat(resume(c))
+                c += 1
+            acc
+        Choose.fail() => []
+        return sol => [sol]
+
+fn main():
+    let sols = solve_queens(8)
+    println("8-Queens solutions found via multi-shot Choose effect: {sols.len()}")
+    println("First solution: {sols[0]}")
+
+test "4-queens has 2 solutions and 8-queens has 92":
+    assert_eq(solve_queens(4).len(), 2)
+    assert_eq(solve_queens(8).len(), 92)

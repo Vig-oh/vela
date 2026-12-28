@@ -1,0 +1,85 @@
+{
+  "name": "vela",
+  "displayName": "Vela Language Support",
+  "description": "Syntax highlighting, live diagnostics, hover types, go-to-definition, formatting, and run/test/build commands for the Vela programming language.",
+  "version": "1.0.0",
+  "publisher": "vela-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:vela"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "vela",
+        "aliases": [
+          "Vela",
+          "vela"
+        ],
+        "extensions": [
+          ".vela"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vela",
+        "scopeName": "source.vela",
+        "path": "./syntaxes/vela.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "vela.runFile",
+        "title": "Vela: Run Current File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "vela.testFile",
+        "title": "Vela: Test Current File",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "vela.buildNative",
+        "title": "Vela: Build Native Binary",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "vela.restartServer",
+        "title": "Vela: Restart Language Server"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "editorLangId == vela",
+          "command": "vela.runFile",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Vela",
+      "properties": {
+        "vela.executablePath": {
+          "type": "string",
+          "default": "vela",
+          "description": "Path to the vela CLI executable (defaults to 'vela' on PATH or ~/.local/bin/vela)."
+        },
+        "vela.enableLSP": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in Vela Language Server (diagnostics, hover, go-to-definition, outline, formatting)."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,64 @@
+/// Domain modeling with `distinct` types, exhaustive state machines,
+/// record spread updates, and runtime-checked `requires`/`ensures` contracts.
+
+type AccountId = distinct Int
+
+type AccountState:
+    Active
+    Frozen
+    Closed
+
+type BankError:
+    FrozenAccount
+    ClosedAccount
+    InsufficientFunds(available: Int, requested: Int)
+
+type Account:
+    id: AccountId
+    owner: String
+    balance: Int
+    state: AccountState
+
+pub fn deposit(acc: Account, amount: Int) -> Result[Account, BankError]
+    requires amount > 0
+:
+    match acc.state:
+        Active: Ok(Account(..acc, balance: acc.balance + amount))
+        Frozen: Err(BankError.FrozenAccount)
+        Closed: Err(BankError.ClosedAccount)
+
+pub fn withdraw(acc: Account, amount: Int) -> Result[Account, BankError]
+    requires amount > 0
+    ensures r => match r:
+        Ok(next): next.balance >= 0
+        Err(_): true
+:
+    match acc.state:
+        Frozen: Err(BankError.FrozenAccount)
+        Closed: Err(BankError.ClosedAccount)
+        Active:
+            if amount > acc.balance:
+                Err(BankError.InsufficientFunds(available: acc.balance, requested: amount))
+            else:
+                Ok(Account(..acc, balance: acc.balance - amount))
+
+fn main():
+    let start = Account(id: AccountId(42), owner: "Vigo", balance: 100, state: AccountState.Active)
+    match deposit(start, 50):
+        Ok(a1):
+            println("{a1.owner} after deposit: {a1.balance}")
+            match withdraw(a1, 30):
+                Ok(a2): println("{a2.owner} after withdraw: {a2.balance}")
+                Err(_): println("withdraw failed")
+        Err(_):
+            println("deposit failed")
+
+test "bank state machine and contracts":
+    let acc = Account(id: AccountId(1), owner: "Ada", balance: 100, state: AccountState.Active)
+    match withdraw(acc, 40):
+        Ok(next): assert_eq(next.balance, 60)
+        Err(_): assert(false)
+    let frozen = Account(..acc, state: AccountState.Frozen)
+    match deposit(frozen, 10):
+        Err(BankError.FrozenAccount): assert(true)
+        _: assert(false)

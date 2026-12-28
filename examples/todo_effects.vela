@@ -1,0 +1,73 @@
+/// Demonstrates capability-based dependency injection and mocking via algebraic effects.
+type TaskId = distinct Int
+
+type Todo:
+    id: TaskId
+    title: String
+    done: Bool
+
+effect Log:
+    fn info(msg: String) -> Unit
+
+effect TodoStore:
+    fn load() -> List[Todo]
+    fn save(items: List[Todo]) -> Unit
+
+/// Core business logic stays decoupled from storage and logging implementations.
+pub fn add_todo(title: String) -> Todo ! {TodoStore, Log}
+    requires title.len() > 0
+:
+    let items = TodoStore.load()
+    let item = Todo(id: TaskId(items.len() + 1), title: title, done: false)
+    TodoStore.save(items.push(item))
+    Log.info("added todo #{item.id}: {item.title}")
+    item
+
+pub fn complete_todo(id: TaskId) -> Bool ! {TodoStore, Log}:
+    let items = TodoStore.load()
+    let mut found = false
+    let mut updated: List[Todo] = []
+    for t in items:
+        if t.id == id:
+            found = true
+            updated = updated.push(Todo(..t, done: true))
+            Log.info("completed todo #{id}")
+        else:
+            updated = updated.push(t)
+    TodoStore.save(updated)
+    found
+
+fn demo() -> List[Todo] ! {TodoStore, Log}:
+    let _ = add_todo("Design dream language")
+    let _ = add_todo("Ship C99 backend")
+    let _ = complete_todo(TaskId(1))
+    TodoStore.load()
+
+fn main():
+    let mut db: List[Todo] = []
+    let final_items = handle demo():
+        TodoStore.load() => resume(db)
+        TodoStore.save(xs) =>
+            db = xs
+            resume(())
+        Log.info(msg) =>
+            println("[log] {msg}")
+            resume(())
+    for t in final_items:
+        let mark = if t.done: "[x]" else: "[ ]"
+        println("{mark} {t.id}. {t.title}")
+
+test "todo business logic runs cleanly against in-memory handlers":
+    let mut db: List[Todo] = []
+    let mut logs: List[String] = []
+    let t = handle add_todo("Write docs"):
+        TodoStore.load() => resume(db)
+        TodoStore.save(xs) =>
+            db = xs
+            resume(())
+        Log.info(msg) =>
+            logs = logs.push(msg)
+            resume(())
+    assert_eq(t.title, "Write docs")
+    assert_eq(db.len(), 1)
+    assert_eq(logs.len(), 1)

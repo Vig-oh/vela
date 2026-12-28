@@ -1,0 +1,4 @@
+/// Command-line argument helpers using the `Env` algebraic effect.
+
+/// Returns the process CLI arguments (excluding the program binary path).
+pub fn all() -> List[String] ! Env = Env.args()

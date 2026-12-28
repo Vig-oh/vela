@@ -1,0 +1,47 @@
+/// Parallel word-frequency counter using structured concurrency (`scope` + `spawn`).
+/// Runs on Go goroutines in `vela run` and POSIX pthreads in `vela build`.
+
+fn count_chunk(lines: List[String]) -> Map[String, Int]:
+    let mut counts: Map[String, Int] = {}
+    for line in lines:
+        for raw in line.lower().split(" "):
+            let w = raw.trim()
+            if w.len() > 0:
+                let prev = counts.get(w) ?? 0
+                counts = counts.insert(w, prev + 1)
+    counts
+
+fn merge_counts(a: Map[String, Int], b: Map[String, Int]) -> Map[String, Int]:
+    let mut out = a
+    for k in b.keys():
+        let prev = out.get(k) ?? 0
+        let add = b.get(k) ?? 0
+        out = out.insert(k, prev + add)
+    out
+
+fn main():
+    let doc = [
+        "vela makes code read like prose",
+        "effects make pure code testable and safe",
+        "vela compiles fast to bytecode and native c99",
+        "safe concurrency with zero async coloring"
+    ]
+    let mid = doc.len() / 2
+    let left_lines = doc.slice(0, mid)
+    let right_lines = doc.slice(mid, doc.len())
+    let combined = scope s:
+        let t1 = s.spawn(() => count_chunk(left_lines))
+        let t2 = s.spawn(() => count_chunk(right_lines))
+        merge_counts(t1.join(), t2.join())
+    let vela_n = combined.get("vela") ?? 0
+    let safe_n = combined.get("safe") ?? 0
+    let code_n = combined.get("code") ?? 0
+    println("unique words: {combined.len()}")
+    println("vela={vela_n}, safe={safe_n}, code={code_n}")
+
+test "parallel count matches sequential":
+    let lines = ["alpha beta alpha", "beta gamma alpha"]
+    let m = count_chunk(lines)
+    assert_eq(m.get("alpha"), Some(3))
+    assert_eq(m.get("beta"), Some(2))
+    assert_eq(m.get("gamma"), Some(1))

@@ -1,0 +1,19 @@
+# Compiled CLI binary
+/vela
+
+# Packaged VS Code extension archives
+*.vsix
+
+# Build / test / benchmark outputs
+*.out
+*.exe
+*.c.tmp
+/tmp/
+coverage.out
+
+# OS & editor files
+.DS_Store
+*.swp
+*~
+.vscode-test/
+node_modules/

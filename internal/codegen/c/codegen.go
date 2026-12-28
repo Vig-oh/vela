@@ -1,0 +1,1466 @@
+// Package cgen transpiles a Vela program into clean C99 source code and invokes
+// GCC to produce standalone linux/amd64 native executables backed by vela_rt.c.
+package cgen
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"vela/internal/ast"
+	"vela/internal/diag"
+	"vela/internal/resolve"
+	"vela/internal/typecheck"
+	crt "vela/runtime/c"
+)
+
+// BuildOptions configures native compilation.
+type BuildOptions struct {
+	OutPath  string
+	Release  bool
+	Sanitize bool // enables -g -fsanitize=address,undefined
+	KeepC    string
+}
+
+type localVar struct {
+	name    string
+	cName   string
+	isBoxed bool // true if mutated across a handler/closure
+}
+
+type closureDef struct {
+	cFnName string
+	params  []ast.Param
+	body    ast.Expr
+	envVars []localVar // captured locals
+	isAbort bool
+	isArm   bool
+}
+
+type generator struct {
+	prog      *resolve.Program
+	checked   *typecheck.CheckResult
+	diags     *diag.Bag
+	release   bool
+	ctors     map[string][]string // tag -> field names
+	effects   map[string]bool
+	modAlias  map[string]string
+	fnNames   map[string]string // vela name -> C fn name
+	closures  []*closureDef
+	protos    strings.Builder
+	defs      strings.Builder
+	initBody  strings.Builder
+	nextID    int
+	scopes    [][]localVar
+	inFn      bool
+	retLabel  string
+	inHandler bool
+	inLoop    bool
+}
+
+// EmitC generates C99 source code for prog.
+func EmitC(prog *resolve.Program, checked *typecheck.CheckResult, release bool, diags *diag.Bag) (string, error) {
+	g := &generator{
+		prog:     prog,
+		checked:  checked,
+		diags:    diags,
+		release:  release,
+		ctors:    map[string][]string{},
+		effects:  map[string]bool{},
+		fnNames:  map[string]string{},
+		modAlias: map[string]string{},
+	}
+
+	if checked != nil {
+		for _, td := range checked.Types {
+			switch td.Kind {
+			case ast.TypeRecord:
+				fs := make([]string, len(td.Fields))
+				for i, f := range td.Fields {
+					fs[i] = f.Name
+				}
+				g.ctors[td.Name] = fs
+			case ast.TypeDistinct:
+				g.ctors[td.Name] = []string{"value"}
+			case ast.TypeSum:
+				for _, v := range td.Variants {
+					fs := make([]string, len(v.Fields))
+					for i, f := range v.Fields {
+						fs[i] = f.Name
+					}
+					g.ctors[td.Name+"."+v.Name] = fs
+					g.ctors[v.Name] = fs
+				}
+			}
+		}
+		for eff := range checked.Effects {
+			g.effects[eff] = true
+		}
+	}
+
+	// Register all top-level functions and impl methods.
+	type fnItem struct {
+		mod   *resolve.Module
+		decl  *ast.FnDecl
+		cName string
+	}
+	var items []fnItem
+	hasMain := false
+	for _, mod := range prog.Modules {
+		for _, d := range mod.AST.Decls {
+			switch x := d.(type) {
+			case *ast.FnDecl:
+				if x.Body == nil {
+					continue
+				}
+				cn := "vf_" + sanitize(mod.Name+"_"+x.Name)
+				if x.Name == "main" && mod.ID == prog.Entry.ID {
+					cn = "vf_vela_main"
+					hasMain = true
+				}
+				g.fnNames[x.Name] = cn
+				g.fnNames[mod.Name+"."+x.Name] = cn
+				items = append(items, fnItem{mod: mod, decl: x, cName: cn})
+				fmt.Fprintf(&g.protos, "static VelaVal %s(VelaClosure *_self, VelaVal *_args, int _argc);\n", cn)
+			case *ast.ImplDecl:
+				target := ""
+				if nt, ok := x.Target.(*ast.NamedType); ok {
+					target = nt.Name
+				}
+				for _, m := range x.Methods {
+					if m.Body == nil {
+						continue
+					}
+					cn := "vf_" + sanitize(target+"_"+m.Name)
+					g.fnNames[target+"."+m.Name] = cn
+					items = append(items, fnItem{mod: mod, decl: m, cName: cn})
+					fmt.Fprintf(&g.protos, "static VelaVal %s(VelaClosure *_self, VelaVal *_args, int _argc);\n", cn)
+				}
+			}
+		}
+	}
+
+	// Emit field name tables for constructors.
+	var tables strings.Builder
+	emittedTables := map[string]bool{}
+	for tag, fields := range g.ctors {
+		tname := "fields_" + sanitize(tag)
+		if emittedTables[tname] || len(fields) == 0 {
+			continue
+		}
+		emittedTables[tname] = true
+		var qs []string
+		for _, f := range fields {
+			qs = append(qs, cStr(f))
+		}
+		fmt.Fprintf(&tables, "static const char *%s[] = {%s};\n", tname, strings.Join(qs, ", "))
+	}
+
+	// Compile global let initializers.
+	for _, mod := range prog.Modules {
+		g.modAlias = mod.Imports
+		for _, d := range mod.AST.Decls {
+			ld, ok := d.(*ast.LetDecl)
+			if !ok {
+				continue
+			}
+			cn := "vg_" + sanitize(ld.Name)
+			fmt.Fprintf(&g.protos, "static VelaVal %s;\n", cn)
+			g.fnNames["$global:"+ld.Name] = cn
+			var sb strings.Builder
+			expr := g.emitExpr(&sb, ld.Value)
+			g.initBody.WriteString(sb.String())
+			fmt.Fprintf(&g.initBody, "    %s = %s;\n", cn, expr)
+		}
+	}
+
+	// Emit all top-level functions.
+	for _, it := range items {
+		g.modAlias = it.mod.Imports
+		g.emitFn(it.cName, it.decl)
+	}
+
+	// Emit lambda-lifted closures (loop because emitting a closure may discover nested closures!).
+	for i := 0; i < len(g.closures); i++ {
+		cl := g.closures[i]
+		g.emitClosureFn(cl)
+	}
+
+	if diags.HasErrors() {
+		return "", fmt.Errorf("native codegen failed with %d error(s)", diags.ErrorCount())
+	}
+
+	var out strings.Builder
+	out.WriteString("/* Generated by Vela C99 backend — do not edit manually */\n")
+	out.WriteString("#include \"vela_rt.h\"\n")
+	out.WriteString("#include <math.h>\n\n")
+	out.WriteString(tables.String())
+	out.WriteString("\n")
+	out.WriteString(g.protos.String())
+	out.WriteString("\n")
+	out.WriteString(g.defs.String())
+	out.WriteString("\nint main(int argc, char **argv) {\n")
+	out.WriteString("    vela_rt_init(argc, argv);\n")
+	out.WriteString(g.initBody.String())
+	if hasMain {
+		out.WriteString("    VelaVal _mres = vf_vela_main(NULL, NULL, 0);\n")
+		out.WriteString("    vela_release(_mres);\n")
+	}
+	out.WriteString("    vela_rt_shutdown();\n")
+	out.WriteString("    return 0;\n")
+	out.WriteString("}\n")
+	return out.String(), nil
+}
+
+// Build compiles a Vela program to a native executable using GCC.
+func Build(prog *resolve.Program, checked *typecheck.CheckResult, opts BuildOptions, diags *diag.Bag) error {
+	cSrc, err := EmitC(prog, checked, opts.Release, diags)
+	if err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp("", "vela_build_*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	rtH := filepath.Join(tmpDir, "vela_rt.h")
+	rtC := filepath.Join(tmpDir, "vela_rt.c")
+	mainC := filepath.Join(tmpDir, "main.c")
+	if err := os.WriteFile(rtH, []byte(crt.Header), 0644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(rtC, []byte(crt.Source), 0644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(mainC, []byte(cSrc), 0644); err != nil {
+		return err
+	}
+	if opts.KeepC != "" {
+		_ = os.WriteFile(opts.KeepC, []byte(cSrc), 0644)
+	}
+
+	outPath := opts.OutPath
+	if outPath == "" {
+		outPath = strings.TrimSuffix(filepath.Base(prog.Entry.File.Name), ".vela")
+	}
+	args := []string{"-std=c99", "-I" + tmpDir}
+	if opts.Sanitize {
+		args = append(args, "-g", "-O1", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
+	} else if opts.Release {
+		args = append(args, "-O3", "-DVELA_RELEASE", "-DNDEBUG")
+	} else {
+		args = append(args, "-O2")
+	}
+	args = append(args, mainC, rtC, "-pthread", "-lm", "-o", outPath)
+
+	cmd := exec.Command("gcc", args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("gcc failed: %v\n%s", err, string(output))
+	}
+	return nil
+}
+
+func (g *generator) tmp() string {
+	g.nextID++
+	return fmt.Sprintf("_t%d", g.nextID)
+}
+
+func (g *generator) pushScope() {
+	g.scopes = append(g.scopes, nil)
+}
+
+func (g *generator) popScope() {
+	g.scopes = g.scopes[:len(g.scopes)-1]
+}
+
+func (g *generator) declare(name string) localVar {
+	lv := localVar{name: name, cName: "v_" + sanitize(name) + fmt.Sprintf("_%d", g.nextID)}
+	g.nextID++
+	if len(g.scopes) > 0 {
+		g.scopes[len(g.scopes)-1] = append(g.scopes[len(g.scopes)-1], lv)
+	}
+	return lv
+}
+
+func (g *generator) lookup(name string) (localVar, bool) {
+	for i := len(g.scopes) - 1; i >= 0; i-- {
+		for j := len(g.scopes[i]) - 1; j >= 0; j-- {
+			if g.scopes[i][j].name == name {
+				return g.scopes[i][j], true
+			}
+		}
+	}
+	return localVar{}, false
+}
+
+func (g *generator) emitFn(cName string, decl *ast.FnDecl) {
+	g.scopes = nil
+	g.pushScope()
+	var body strings.Builder
+	body.WriteString("    (void)_self; (void)_args; (void)_argc;\n")
+	for i, p := range decl.Params {
+		lv := g.declare(p.Name)
+		fmt.Fprintf(&body, "    VelaVal %s = (%d < _argc) ? vela_retain(_args[%d]) : vela_unit();\n", lv.cName, i, i)
+	}
+	if !g.release {
+		for _, con := range decl.Contracts {
+			if !con.IsEnsures {
+				ce := g.emitExpr(&body, con.Expr)
+				msg := fmt.Sprintf("requires contract failed in '%s'", decl.Name)
+				fmt.Fprintf(&body, "    vela_assert(%s, %s);\n", ce, cStr(msg))
+			}
+		}
+	}
+	res := g.emitExpr(&body, decl.Body)
+	if !g.release {
+		for _, con := range decl.Contracts {
+			if con.IsEnsures {
+				if lam, ok := con.Expr.(*ast.LambdaExpr); ok && len(lam.Params) == 1 {
+					lamExpr := g.emitExpr(&body, lam)
+					msg := fmt.Sprintf("ensures contract failed in '%s'", decl.Name)
+					tmp := g.tmp()
+					fmt.Fprintf(&body, "    VelaVal %s = %s;\n", tmp, res)
+					fmt.Fprintf(&body, "    vela_assert(vela_call(%s, &%s, 1), %s);\n", lamExpr, tmp, cStr(msg))
+					res = tmp
+				} else {
+					ce := g.emitExpr(&body, con.Expr)
+					msg := fmt.Sprintf("ensures contract failed in '%s'", decl.Name)
+					fmt.Fprintf(&body, "    vela_assert(%s, %s);\n", ce, cStr(msg))
+				}
+			}
+		}
+	}
+	fmt.Fprintf(&body, "    return %s;\n", res)
+	g.popScope()
+
+	fmt.Fprintf(&g.defs, "static VelaVal %s(VelaClosure *_self, VelaVal *_args, int _argc) {\n%s}\n\n", cName, body.String())
+}
+
+func (g *generator) emitClosureFn(cl *closureDef) {
+	savedScopes := g.scopes
+	g.scopes = nil
+	g.pushScope()
+	var body strings.Builder
+	body.WriteString("    (void)_self; (void)_args; (void)_argc;\n")
+	for i, ev := range cl.envVars {
+		lv := localVar{name: ev.name, cName: "env_" + sanitize(ev.name) + fmt.Sprintf("_%d", i)}
+		g.scopes[0] = append(g.scopes[0], lv)
+		fmt.Fprintf(&body, "    VelaVal %s = vela_retain(_self->env[%d]);\n", lv.cName, i)
+	}
+	for i, p := range cl.params {
+		lv := g.declare(p.Name)
+		fmt.Fprintf(&body, "    VelaVal %s = (%d < _argc) ? vela_retain(_args[%d]) : vela_unit();\n", lv.cName, i, i)
+	}
+	res := g.emitExpr(&body, cl.body)
+	fmt.Fprintf(&body, "    return %s;\n", res)
+	g.popScope()
+	g.scopes = savedScopes
+
+	fmt.Fprintf(&g.defs, "static VelaVal %s(VelaClosure *_self, VelaVal *_args, int _argc) {\n%s}\n\n", cl.cFnName, body.String())
+}
+
+func (g *generator) collectFreeVars(e ast.Expr, bound map[string]bool, out map[string]localVar) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *ast.IdentExpr:
+		if !bound[x.Name] {
+			if lv, ok := g.lookup(x.Name); ok {
+				out[x.Name] = lv
+			}
+		}
+	case *ast.BlockExpr:
+		local := copySet(bound)
+		for _, st := range x.Stmts {
+			switch s := st.(type) {
+			case *ast.LetStmt:
+				g.collectFreeVars(s.Value, local, out)
+				collectPatVars(s.Pat, local)
+			case *ast.AssignStmt:
+				if !local[s.Target] {
+					if lv, ok := g.lookup(s.Target); ok {
+						out[s.Target] = lv
+					}
+				}
+				g.collectFreeVars(s.Value, local, out)
+			case *ast.ForStmt:
+				g.collectFreeVars(s.Iter, local, out)
+				inner := copySet(local)
+				collectPatVars(s.Pat, inner)
+				g.collectFreeVars(s.Body, inner, out)
+			case *ast.WhileStmt:
+				g.collectFreeVars(s.Cond, local, out)
+				g.collectFreeVars(s.Body, local, out)
+			case *ast.ExprStmt:
+				g.collectFreeVars(s.Expr, local, out)
+			}
+		}
+	case *ast.BinaryExpr:
+		g.collectFreeVars(x.Left, bound, out)
+		g.collectFreeVars(x.Right, bound, out)
+	case *ast.UnaryExpr:
+		g.collectFreeVars(x.Expr, bound, out)
+	case *ast.CallExpr:
+		g.collectFreeVars(x.Callee, bound, out)
+		for _, a := range x.Args {
+			g.collectFreeVars(a.Value, bound, out)
+		}
+	case *ast.FieldExpr:
+		g.collectFreeVars(x.Obj, bound, out)
+	case *ast.IndexExpr:
+		g.collectFreeVars(x.Obj, bound, out)
+		g.collectFreeVars(x.Index, bound, out)
+	case *ast.TryExpr:
+		g.collectFreeVars(x.Expr, bound, out)
+	case *ast.ReturnExpr:
+		g.collectFreeVars(x.Value, bound, out)
+	case *ast.ListExpr:
+		for _, el := range x.Elems {
+			g.collectFreeVars(el, bound, out)
+		}
+	case *ast.TupleExpr:
+		for _, el := range x.Elems {
+			g.collectFreeVars(el, bound, out)
+		}
+	case *ast.MapExpr:
+		for _, ent := range x.Entries {
+			g.collectFreeVars(ent.Key, bound, out)
+			g.collectFreeVars(ent.Value, bound, out)
+		}
+	case *ast.InterpStringExpr:
+		for _, p := range x.Parts {
+			if p.IsExpr {
+				g.collectFreeVars(p.Expr, bound, out)
+			}
+		}
+	case *ast.IfExpr:
+		g.collectFreeVars(x.Cond, bound, out)
+		g.collectFreeVars(x.Then, bound, out)
+		g.collectFreeVars(x.Else, bound, out)
+	case *ast.MatchExpr:
+		g.collectFreeVars(x.Scrutinee, bound, out)
+		for _, arm := range x.Arms {
+			inner := copySet(bound)
+			collectPatVars(arm.Pat, inner)
+			g.collectFreeVars(arm.Guard, inner, out)
+			g.collectFreeVars(arm.Body, inner, out)
+		}
+	case *ast.LambdaExpr:
+		inner := copySet(bound)
+		for _, p := range x.Params {
+			inner[p.Name] = true
+		}
+		g.collectFreeVars(x.Body, inner, out)
+	case *ast.HandleExpr:
+		g.collectFreeVars(x.Expr, bound, out)
+		for _, arm := range x.Arms {
+			inner := copySet(bound)
+			for _, p := range arm.Params {
+				collectPatVars(p, inner)
+			}
+			inner["resume"] = true
+			g.collectFreeVars(arm.Body, inner, out)
+		}
+	case *ast.ScopeExpr:
+		inner := copySet(bound)
+		inner[x.Name] = true
+		g.collectFreeVars(x.Body, inner, out)
+	}
+}
+
+func collectPatVars(p ast.Pattern, set map[string]bool) {
+	switch x := p.(type) {
+	case *ast.VarPat:
+		set[x.Name] = true
+	case *ast.AsPat:
+		set[x.Name] = true
+		collectPatVars(x.Pat, set)
+	case *ast.OrPat:
+		collectPatVars(x.Left, set)
+		collectPatVars(x.Right, set)
+	case *ast.TuplePat:
+		for _, el := range x.Elems {
+			collectPatVars(el, set)
+		}
+	case *ast.ListPat:
+		for _, el := range x.Elems {
+			collectPatVars(el, set)
+		}
+		if x.HasRest && x.Rest != "_" {
+			set[x.Rest] = true
+		}
+	case *ast.CtorPat:
+		for _, f := range x.Fields {
+			collectPatVars(f.Pat, set)
+		}
+	}
+}
+
+func copySet(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (g *generator) makeClosure(sb *strings.Builder, params []ast.Param, body ast.Expr) string {
+	bound := map[string]bool{}
+	for _, p := range params {
+		bound[p.Name] = true
+	}
+	freeMap := map[string]localVar{}
+	g.collectFreeVars(body, bound, freeMap)
+	var envVars []localVar
+	for _, lv := range freeMap {
+		envVars = append(envVars, lv)
+	}
+	cFnName := fmt.Sprintf("vf_closure_%d", len(g.closures)+1)
+	g.closures = append(g.closures, &closureDef{
+		cFnName: cFnName,
+		params:  params,
+		body:    body,
+		envVars: envVars,
+	})
+	fmt.Fprintf(&g.protos, "static VelaVal %s(VelaClosure *_self, VelaVal *_args, int _argc);\n", cFnName)
+	tmp := g.tmp()
+	if len(envVars) == 0 {
+		fmt.Fprintf(sb, "    VelaVal %s = vela_closure_new(%s, 0, NULL);\n", tmp, cFnName)
+	} else {
+		earr := g.tmp()
+		var vals []string
+		for _, ev := range envVars {
+			vals = append(vals, ev.cName)
+		}
+		fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", earr, strings.Join(vals, ", "))
+		fmt.Fprintf(sb, "    VelaVal %s = vela_closure_new(%s, %d, %s);\n", tmp, cFnName, len(envVars), earr)
+	}
+	return tmp
+}
+
+func (g *generator) emitExpr(sb *strings.Builder, e ast.Expr) string {
+	if e == nil {
+		return "vela_unit()"
+	}
+	switch x := e.(type) {
+	case *ast.IntLit:
+		return fmt.Sprintf("vela_int(%dLL)", x.Value)
+	case *ast.FloatLit:
+		return fmt.Sprintf("vela_float(%g)", x.Value)
+	case *ast.BoolLit:
+		return fmt.Sprintf("vela_bool(%t)", x.Value)
+	case *ast.CharLit:
+		return fmt.Sprintf("vela_char(%d)", int32(x.Value))
+	case *ast.StringLit:
+		return fmt.Sprintf("vela_str_lit(%s)", cStr(x.Value))
+	case *ast.UnitLit:
+		return "vela_unit()"
+	case *ast.InterpStringExpr:
+		if len(x.Parts) == 0 {
+			return "vela_str_lit(\"\")"
+		}
+		var acc string
+		for i, p := range x.Parts {
+			var part string
+			if p.IsExpr {
+				part = g.emitExpr(sb, p.Expr)
+			} else {
+				part = fmt.Sprintf("vela_str_lit(%s)", cStr(p.Text))
+			}
+			if i == 0 {
+				acc = g.tmp()
+				fmt.Fprintf(sb, "    VelaVal %s = vela_to_string(%s);\n", acc, part)
+			} else {
+				next := g.tmp()
+				fmt.Fprintf(sb, "    VelaVal %s = vela_concat(%s, %s);\n", next, acc, part)
+				acc = next
+			}
+		}
+		return acc
+	case *ast.IdentExpr:
+		if lv, ok := g.lookup(x.Name); ok {
+			return fmt.Sprintf("vela_retain(%s)", lv.cName)
+		}
+		if gn, ok := g.fnNames["$global:"+x.Name]; ok {
+			return fmt.Sprintf("vela_retain(%s)", gn)
+		}
+		if fields, ok := g.ctors[x.Name]; ok && len(fields) == 0 {
+			return fmt.Sprintf("vela_ctor_new(%s, 0, NULL, NULL)", cStr(g.canonicalTag(x.Name)))
+		}
+		if cn, ok := g.fnNames[x.Name]; ok {
+			return fmt.Sprintf("vela_closure_new(%s, 0, NULL)", cn)
+		}
+		return "vela_unit()"
+	case *ast.ListExpr:
+		if len(x.Elems) == 0 {
+			return "vela_list_new(4)"
+		}
+		arr := g.tmp()
+		var elems []string
+		for _, el := range x.Elems {
+			elems = append(elems, g.emitExpr(sb, el))
+		}
+		fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", arr, strings.Join(elems, ", "))
+		res := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = vela_list_from(%s, %d);\n", res, arr, len(elems))
+		return res
+	case *ast.TupleExpr:
+		arr := g.tmp()
+		var elems []string
+		for _, el := range x.Elems {
+			elems = append(elems, g.emitExpr(sb, el))
+		}
+		fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", arr, strings.Join(elems, ", "))
+		res := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = vela_tuple_new(%d, %s);\n", res, len(elems), arr)
+		return res
+	case *ast.MapExpr:
+		res := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = vela_map_new(%d);\n", res, len(x.Entries)+4)
+		for _, ent := range x.Entries {
+			k := g.emitExpr(sb, ent.Key)
+			v := g.emitExpr(sb, ent.Value)
+			fmt.Fprintf(sb, "    %s = vela_map_insert(%s, %s, %s);\n", res, res, k, v)
+		}
+		return res
+	case *ast.BlockExpr:
+		return g.emitBlock(sb, x)
+	case *ast.UnaryExpr:
+		v := g.emitExpr(sb, x.Expr)
+		if x.Op == "-" {
+			return fmt.Sprintf("vela_neg(%s)", v)
+		}
+		return fmt.Sprintf("vela_not(%s)", v)
+	case *ast.BinaryExpr:
+		return g.emitBinary(sb, x)
+	case *ast.CallExpr:
+		return g.emitCall(sb, x)
+	case *ast.FieldExpr:
+		if id, ok := x.Obj.(*ast.IdentExpr); ok {
+			tag := id.Name + "." + x.Field
+			if fields, ok := g.ctors[tag]; ok && len(fields) == 0 {
+				return fmt.Sprintf("vela_ctor_new(%s, 0, NULL, NULL)", cStr(tag))
+			}
+		}
+		obj := g.emitExpr(sb, x.Obj)
+		return fmt.Sprintf("vela_get_field(%s, %s)", obj, cStr(x.Field))
+	case *ast.IndexExpr:
+		return fmt.Sprintf("vela_index(%s, %s)", g.emitExpr(sb, x.Obj), g.emitExpr(sb, x.Index))
+	case *ast.TryExpr:
+		v := g.emitExpr(sb, x.Expr)
+		tmp := g.tmp()
+		out := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", tmp, v)
+		fmt.Fprintf(sb, "    if (!vela_match_tag(%s, \"Result.Ok\") && !vela_match_tag(%s, \"Option.Some\")) { return %s; }\n", tmp, tmp, tmp)
+		fmt.Fprintf(sb, "    VelaVal %s = vela_extract(%s, 0);\n", out, tmp)
+		return out
+	case *ast.ReturnExpr:
+		val := g.emitExpr(sb, x.Value)
+		fmt.Fprintf(sb, "    return %s;\n", val)
+		return "vela_unit()"
+	case *ast.BreakExpr:
+		sb.WriteString("    break;\n")
+		return "vela_unit()"
+	case *ast.ContinueExpr:
+		sb.WriteString("    continue;\n")
+		return "vela_unit()"
+	case *ast.LambdaExpr:
+		return g.makeClosure(sb, x.Params, x.Body)
+	case *ast.IfExpr:
+		cond := g.emitExpr(sb, x.Cond)
+		res := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = vela_unit();\n", res)
+		fmt.Fprintf(sb, "    if (%s.as.b) {\n", cond)
+		var tb strings.Builder
+		tv := g.emitExpr(&tb, x.Then)
+		sb.WriteString(tb.String())
+		fmt.Fprintf(sb, "        %s = %s;\n", res, tv)
+		if x.Else != nil {
+			sb.WriteString("    } else {\n")
+			var eb strings.Builder
+			ev := g.emitExpr(&eb, x.Else)
+			sb.WriteString(eb.String())
+			fmt.Fprintf(sb, "        %s = %s;\n", res, ev)
+		}
+		sb.WriteString("    }\n")
+		return res
+	case *ast.MatchExpr:
+		return g.emitMatch(sb, x)
+	case *ast.HandleExpr:
+		return g.emitHandle(sb, x)
+	case *ast.ScopeExpr:
+		sc := g.declare(x.Name)
+		fmt.Fprintf(sb, "    VelaVal %s = vela_scope_new();\n", sc.cName)
+		res := g.emitBlock(sb, x.Body)
+		resVar := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", resVar, res)
+		fmt.Fprintf(sb, "    vela_scope_wait(%s);\n", sc.cName)
+		return resVar
+	}
+	return "vela_unit()"
+}
+
+func (g *generator) emitBlock(sb *strings.Builder, b *ast.BlockExpr) string {
+	g.pushScope()
+	defer g.popScope()
+	last := "vela_unit()"
+	for i, st := range b.Stmts {
+		isLast := i == len(b.Stmts)-1
+		switch s := st.(type) {
+		case *ast.LetStmt:
+			v := g.emitExpr(sb, s.Value)
+			g.emitBindPattern(sb, s.Pat, v)
+			last = "vela_unit()"
+		case *ast.AssignStmt:
+			lv, ok := g.lookup(s.Target)
+			if !ok {
+				continue
+			}
+			// Perceus-style FBIP move fast path: `xs = xs.push(elem)` avoids the extra retain so rc==1 mutates in place!
+			if s.Op == "=" {
+				if call, isCall := s.Value.(*ast.CallExpr); isCall && len(call.Args) == 1 {
+					if fe, isFe := call.Callee.(*ast.FieldExpr); isFe && fe.Field == "push" {
+						if id, isID := fe.Obj.(*ast.IdentExpr); isID && id.Name == s.Target {
+							argExpr := g.emitExpr(sb, call.Args[0].Value)
+							fmt.Fprintf(sb, "    { VelaVal _old = %s; VelaVal _nv = vela_list_push(_old, %s); vela_release(_old); %s = _nv; }\n", lv.cName, argExpr, lv.cName)
+							last = "vela_unit()"
+							continue
+						}
+					}
+				}
+			}
+			v := g.emitExpr(sb, s.Value)
+			switch s.Op {
+			case "=":
+				fmt.Fprintf(sb, "    { VelaVal _nv = %s; vela_release(%s); %s = _nv; }\n", v, lv.cName, lv.cName)
+			case "+=":
+				fmt.Fprintf(sb, "    { VelaVal _nv = vela_add(%s, %s); vela_release(%s); %s = _nv; }\n", lv.cName, v, lv.cName, lv.cName)
+			case "-=":
+				fmt.Fprintf(sb, "    { VelaVal _nv = vela_sub(%s, %s); vela_release(%s); %s = _nv; }\n", lv.cName, v, lv.cName, lv.cName)
+			case "*=":
+				fmt.Fprintf(sb, "    { VelaVal _nv = vela_mul(%s, %s); vela_release(%s); %s = _nv; }\n", lv.cName, v, lv.cName, lv.cName)
+			case "/=":
+				fmt.Fprintf(sb, "    { VelaVal _nv = vela_div(%s, %s); vela_release(%s); %s = _nv; }\n", lv.cName, v, lv.cName, lv.cName)
+			}
+			last = "vela_unit()"
+		case *ast.ForStmt:
+			iter := g.emitExpr(sb, s.Iter)
+			itVar := g.tmp()
+			idxVar := g.tmp()
+			fmt.Fprintf(sb, "    VelaVal %s = %s;\n", itVar, iter)
+			fmt.Fprintf(sb, "    for (int64_t %s = 0; %s < vela_len(%s).as.i; %s++) {\n", idxVar, idxVar, itVar, idxVar)
+			g.pushScope()
+			el := g.tmp()
+			fmt.Fprintf(sb, "        VelaVal %s = vela_index(%s, vela_int(%s));\n", el, itVar, idxVar)
+			g.emitBindPattern(sb, s.Pat, el)
+			_ = g.emitBlock(sb, s.Body)
+			g.popScope()
+			sb.WriteString("    }\n")
+			last = "vela_unit()"
+		case *ast.WhileStmt:
+			sb.WriteString("    while (1) {\n")
+			cond := g.emitExpr(sb, s.Cond)
+			fmt.Fprintf(sb, "        if (!(%s).as.b) break;\n", cond)
+			_ = g.emitBlock(sb, s.Body)
+			sb.WriteString("    }\n")
+			last = "vela_unit()"
+		case *ast.ExprStmt:
+			val := g.emitExpr(sb, s.Expr)
+			if isLast {
+				last = val
+			} else {
+				fmt.Fprintf(sb, "    (void)(%s);\n", val)
+			}
+		}
+	}
+	return last
+}
+
+func (g *generator) emitBinary(sb *strings.Builder, x *ast.BinaryExpr) string {
+	if x.Op == "|>" {
+		if call, ok := x.Right.(*ast.CallExpr); ok {
+			newArgs := append([]ast.CallArg{{Value: x.Left, Span: x.Left.GetSpan()}}, call.Args...)
+			return g.emitCall(sb, &ast.CallExpr{Callee: call.Callee, Args: newArgs, Span: x.Span})
+		}
+		return g.emitCall(sb, &ast.CallExpr{Callee: x.Right, Args: []ast.CallArg{{Value: x.Left, Span: x.Left.GetSpan()}}, Span: x.Span})
+	}
+	if x.Op == "??" {
+		lv := g.emitExpr(sb, x.Left)
+		tmp := g.tmp()
+		out := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", tmp, lv)
+		fmt.Fprintf(sb, "    VelaVal %s;\n", out)
+		fmt.Fprintf(sb, "    if (vela_match_tag(%s, \"Option.Some\") || vela_match_tag(%s, \"Result.Ok\")) { %s = vela_extract(%s, 0); } else {\n", tmp, tmp, out, tmp)
+		rv := g.emitExpr(sb, x.Right)
+		fmt.Fprintf(sb, "        %s = %s;\n    }\n", out, rv)
+		return out
+	}
+	if x.Op == "&&" {
+		lv := g.emitExpr(sb, x.Left)
+		out := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = vela_bool(false);\n", out)
+		fmt.Fprintf(sb, "    if (%s.as.b) {\n", lv)
+		rv := g.emitExpr(sb, x.Right)
+		fmt.Fprintf(sb, "        %s = %s;\n    }\n", out, rv)
+		return out
+	}
+	if x.Op == "||" {
+		lv := g.emitExpr(sb, x.Left)
+		out := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = vela_bool(true);\n", out)
+		fmt.Fprintf(sb, "    if (!%s.as.b) {\n", lv)
+		rv := g.emitExpr(sb, x.Right)
+		fmt.Fprintf(sb, "        %s = %s;\n    }\n", out, rv)
+		return out
+	}
+	a := g.emitExpr(sb, x.Left)
+	b := g.emitExpr(sb, x.Right)
+	switch x.Op {
+	case "+":
+		return fmt.Sprintf("vela_add(%s, %s)", a, b)
+	case "-":
+		return fmt.Sprintf("vela_sub(%s, %s)", a, b)
+	case "*":
+		return fmt.Sprintf("vela_mul(%s, %s)", a, b)
+	case "/":
+		return fmt.Sprintf("vela_div(%s, %s)", a, b)
+	case "%":
+		return fmt.Sprintf("vela_mod(%s, %s)", a, b)
+	case "==":
+		return fmt.Sprintf("vela_bool(vela_eq(%s, %s))", a, b)
+	case "!=":
+		return fmt.Sprintf("vela_bool(!vela_eq(%s, %s))", a, b)
+	case "<":
+		return fmt.Sprintf("vela_bool(vela_cmp(%s, %s) < 0)", a, b)
+	case "<=":
+		return fmt.Sprintf("vela_bool(vela_cmp(%s, %s) <= 0)", a, b)
+	case ">":
+		return fmt.Sprintf("vela_bool(vela_cmp(%s, %s) > 0)", a, b)
+	case ">=":
+		return fmt.Sprintf("vela_bool(vela_cmp(%s, %s) >= 0)", a, b)
+	case "..":
+		return fmt.Sprintf("vela_range((%s).as.i, (%s).as.i, false)", a, b)
+	case "..=":
+		return fmt.Sprintf("vela_range((%s).as.i, (%s).as.i, true)", a, b)
+	}
+	return "vela_unit()"
+}
+
+func (g *generator) emitCall(sb *strings.Builder, x *ast.CallExpr) string {
+	if fe, ok := x.Callee.(*ast.FieldExpr); ok {
+		if id, ok := fe.Obj.(*ast.IdentExpr); ok {
+			if g.effects[id.Name] {
+				opName := id.Name + "." + fe.Field
+				if len(x.Args) == 0 {
+					return fmt.Sprintf("vela_perform(%s, NULL, 0)", cStr(opName))
+				}
+				arr := g.tmp()
+				var args []string
+				for _, a := range x.Args {
+					args = append(args, g.emitExpr(sb, a.Value))
+				}
+				fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", arr, strings.Join(args, ", "))
+				return fmt.Sprintf("vela_perform(%s, %s, %d)", cStr(opName), arr, len(args))
+			}
+			tag := id.Name + "." + fe.Field
+			if _, ok := g.ctors[tag]; ok {
+				return g.emitCtorCall(sb, tag, x.Args)
+			}
+			if _, isAlias := g.modAlias[id.Name]; isAlias {
+				if cn, ok := g.fnNames[id.Name+"."+fe.Field]; ok {
+					return g.emitDirectCall(sb, cn, x.Args)
+				}
+			}
+		}
+		recv := g.emitExpr(sb, fe.Obj)
+		return g.emitMethod(sb, recv, fe.Field, x.Args)
+	}
+
+	if id, ok := x.Callee.(*ast.IdentExpr); ok {
+		if _, isLocal := g.lookup(id.Name); !isLocal {
+			if _, isCtor := g.ctors[id.Name]; isCtor {
+				return g.emitCtorCall(sb, g.canonicalTag(id.Name), x.Args)
+			}
+			if res, ok := g.emitBuiltinCall(sb, id.Name, x.Args); ok {
+				return res
+			}
+			if cn, ok := g.fnNames[id.Name]; ok {
+				return g.emitDirectCall(sb, cn, x.Args)
+			}
+		}
+	}
+
+	callee := g.emitExpr(sb, x.Callee)
+	if len(x.Args) == 0 {
+		return fmt.Sprintf("vela_call(%s, NULL, 0)", callee)
+	}
+	arr := g.tmp()
+	var args []string
+	for _, a := range x.Args {
+		args = append(args, g.emitExpr(sb, a.Value))
+	}
+	fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", arr, strings.Join(args, ", "))
+	return fmt.Sprintf("vela_call(%s, %s, %d)", callee, arr, len(args))
+}
+
+func (g *generator) emitDirectCall(sb *strings.Builder, cn string, callArgs []ast.CallArg) string {
+	if len(callArgs) == 0 {
+		return fmt.Sprintf("%s(NULL, NULL, 0)", cn)
+	}
+	arr := g.tmp()
+	var args []string
+	for _, a := range callArgs {
+		args = append(args, g.emitExpr(sb, a.Value))
+	}
+	fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", arr, strings.Join(args, ", "))
+	return fmt.Sprintf("%s(NULL, %s, %d)", cn, arr, len(args))
+}
+
+func (g *generator) emitCtorCall(sb *strings.Builder, tag string, callArgs []ast.CallArg) string {
+	fields := g.ctors[tag]
+	tname := "NULL"
+	if len(fields) > 0 {
+		tname = "fields_" + sanitize(tag)
+	}
+	hasSpread := false
+	hasNamed := false
+	for _, a := range callArgs {
+		if a.Spread {
+			hasSpread = true
+		}
+		if a.Name != "" {
+			hasNamed = true
+		}
+	}
+	if hasSpread {
+		var base string
+		var names, vals []string
+		for _, a := range callArgs {
+			if a.Spread {
+				base = g.emitExpr(sb, a.Value)
+			} else {
+				names = append(names, cStr(a.Name))
+				vals = append(vals, g.emitExpr(sb, a.Value))
+			}
+		}
+		narr := g.tmp()
+		varr := g.tmp()
+		fmt.Fprintf(sb, "    const char *%s[] = {%s};\n", narr, strings.Join(names, ", "))
+		fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", varr, strings.Join(vals, ", "))
+		return fmt.Sprintf("vela_ctor_spread(%s, %s, %d, %s, %s)", cStr(tag), base, len(names), narr, varr)
+	}
+	var ordered []string
+	if hasNamed && len(fields) > 0 {
+		byName := map[string]ast.Expr{}
+		for _, a := range callArgs {
+			byName[a.Name] = a.Value
+		}
+		for _, f := range fields {
+			if e, ok := byName[f]; ok {
+				ordered = append(ordered, g.emitExpr(sb, e))
+			} else {
+				ordered = append(ordered, "vela_unit()")
+			}
+		}
+	} else {
+		for _, a := range callArgs {
+			ordered = append(ordered, g.emitExpr(sb, a.Value))
+		}
+	}
+	if len(ordered) == 0 {
+		return fmt.Sprintf("vela_ctor_new(%s, 0, NULL, NULL)", cStr(tag))
+	}
+	arr := g.tmp()
+	fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", arr, strings.Join(ordered, ", "))
+	return fmt.Sprintf("vela_ctor_new(%s, %d, %s, %s)", cStr(tag), len(ordered), tname, arr)
+}
+
+func (g *generator) emitBuiltinCall(sb *strings.Builder, name string, args []ast.CallArg) (string, bool) {
+	switch name {
+	case "print":
+		return fmt.Sprintf("vela_print(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "println":
+		return fmt.Sprintf("vela_println(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "assert":
+		return fmt.Sprintf("vela_assert(%s, \"assertion failed\")", g.emitExpr(sb, args[0].Value)), true
+	case "assert_eq":
+		return fmt.Sprintf("vela_assert_eq(%s, %s)", g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value)), true
+	case "panic":
+		s := g.emitExpr(sb, args[0].Value)
+		return fmt.Sprintf("vela_panic(((VelaStr*)(%s).as.obj)->data)", s), true
+	case "to_string":
+		return fmt.Sprintf("vela_to_string(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "parse_int":
+		return fmt.Sprintf("vela_parse_int(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "parse_float":
+		return fmt.Sprintf("vela_parse_float(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "int_to_float":
+		return fmt.Sprintf("vela_float((double)(%s).as.i)", g.emitExpr(sb, args[0].Value)), true
+	case "float_to_int":
+		return fmt.Sprintf("vela_int((int64_t)(%s).as.f)", g.emitExpr(sb, args[0].Value)), true
+	case "char_code":
+		return fmt.Sprintf("vela_char_code(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "from_char_code":
+		return fmt.Sprintf("vela_from_char_code(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "range":
+		return fmt.Sprintf("vela_range((%s).as.i, (%s).as.i, false)", g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value)), true
+	case "len":
+		return fmt.Sprintf("vela_len(%s)", g.emitExpr(sb, args[0].Value)), true
+	case "chan_new":
+		return "vela_chan_new(64)", true
+	case "chan_buffered":
+		return fmt.Sprintf("vela_chan_new((size_t)(%s).as.i)", g.emitExpr(sb, args[0].Value)), true
+	case "map":
+		return fmt.Sprintf("vela_list_map(%s, %s)", g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value)), true
+	case "filter":
+		return fmt.Sprintf("vela_list_filter(%s, %s)", g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value)), true
+	case "fold":
+		return fmt.Sprintf("vela_list_fold(%s, %s, %s)", g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value), g.emitExpr(sb, args[2].Value)), true
+	case "sum":
+		return fmt.Sprintf("vela_list_sum(%s)", g.emitExpr(sb, args[0].Value)), true
+	}
+	return "", false
+}
+
+func (g *generator) emitMethod(sb *strings.Builder, recv, method string, args []ast.CallArg) string {
+	switch method {
+	case "len":
+		return fmt.Sprintf("vela_len(%s)", recv)
+	case "is_empty":
+		return fmt.Sprintf("vela_bool(vela_len(%s).as.i == 0)", recv)
+	case "push":
+		return fmt.Sprintf("vela_list_push(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "pop":
+		return fmt.Sprintf("vela_list_pop(%s)", recv)
+	case "concat":
+		return fmt.Sprintf("vela_list_concat(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "reverse":
+		return fmt.Sprintf("vela_list_reverse(%s)", recv)
+	case "join":
+		if len(args) == 0 {
+			return fmt.Sprintf("vela_task_join(%s)", recv)
+		}
+		return fmt.Sprintf("vela_list_join(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "map":
+		return fmt.Sprintf("vela_list_map(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "filter":
+		return fmt.Sprintf("vela_list_filter(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "fold":
+		return fmt.Sprintf("vela_list_fold(%s, %s, %s)", recv, g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value))
+	case "sum":
+		return fmt.Sprintf("vela_list_sum(%s)", recv)
+	case "get":
+		r := g.tmp()
+		k := g.emitExpr(sb, args[0].Value)
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("((%s).kind == VELA_MAP ? vela_map_get(%s, %s) : vela_list_get_opt(%s, (%s).as.i))", r, r, k, r, k)
+	case "insert":
+		return fmt.Sprintf("vela_map_insert(%s, %s, %s)", recv, g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value))
+	case "remove":
+		return fmt.Sprintf("vela_map_remove(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "contains":
+		r := g.tmp()
+		a := g.emitExpr(sb, args[0].Value)
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("((%s).kind == VELA_MAP ? vela_map_contains(%s, %s) : ((%s).kind == VELA_STR ? vela_str_contains(%s, %s) : vela_list_contains(%s, %s)))", r, r, a, r, r, a, r, a)
+	case "keys":
+		return fmt.Sprintf("vela_map_keys(%s)", recv)
+	case "values":
+		return fmt.Sprintf("vela_map_values(%s)", recv)
+	case "char_at":
+		return fmt.Sprintf("vela_str_char_at(%s, (%s).as.i)", recv, g.emitExpr(sb, args[0].Value))
+	case "slice":
+		r := g.tmp()
+		a := g.emitExpr(sb, args[0].Value)
+		b := g.emitExpr(sb, args[1].Value)
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("((%s).kind == VELA_STR ? vela_str_slice(%s, (%s).as.i, (%s).as.i) : vela_list_slice(%s, (%s).as.i, (%s).as.i))", r, r, a, b, r, a, b)
+	case "split":
+		return fmt.Sprintf("vela_str_split(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "trim":
+		return fmt.Sprintf("vela_str_trim(%s)", recv)
+	case "lower":
+		return fmt.Sprintf("vela_str_lower(%s)", recv)
+	case "upper":
+		return fmt.Sprintf("vela_str_upper(%s)", recv)
+	case "starts_with":
+		return fmt.Sprintf("vela_str_starts_with(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "ends_with":
+		return fmt.Sprintf("vela_str_ends_with(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "replace":
+		return fmt.Sprintf("vela_str_replace(%s, %s, %s)", recv, g.emitExpr(sb, args[0].Value), g.emitExpr(sb, args[1].Value))
+	case "chars":
+		return fmt.Sprintf("vela_str_chars(%s)", recv)
+	case "to_int":
+		r := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("((%s).kind == VELA_STR ? vela_parse_int(%s) : vela_int((int64_t)(%s).as.f))", r, r, r)
+	case "to_float":
+		r := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("((%s).kind == VELA_STR ? vela_parse_float(%s) : vela_float((double)(%s).as.i))", r, r, r)
+	case "is_some":
+		return fmt.Sprintf("vela_bool(vela_match_tag(%s, \"Option.Some\"))", recv)
+	case "is_none":
+		return fmt.Sprintf("vela_bool(vela_match_tag(%s, \"Option.None\"))", recv)
+	case "is_ok":
+		return fmt.Sprintf("vela_bool(vela_match_tag(%s, \"Result.Ok\"))", recv)
+	case "is_err":
+		return fmt.Sprintf("vela_bool(vela_match_tag(%s, \"Result.Err\"))", recv)
+	case "unwrap_or":
+		r := g.tmp()
+		fb := g.emitExpr(sb, args[0].Value)
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("((vela_match_tag(%s, \"Option.Some\") || vela_match_tag(%s, \"Result.Ok\")) ? vela_extract(%s, 0) : %s)", r, r, r, fb)
+	case "unwrap":
+		r := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("((vela_match_tag(%s, \"Option.Some\") || vela_match_tag(%s, \"Result.Ok\")) ? vela_extract(%s, 0) : vela_panic(\"unwrap failed\"))", r, r, r)
+	case "spawn":
+		return fmt.Sprintf("vela_scope_spawn(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "send":
+		return fmt.Sprintf("vela_chan_send(%s, %s)", recv, g.emitExpr(sb, args[0].Value))
+	case "recv":
+		return fmt.Sprintf("vela_chan_recv(%s)", recv)
+	case "try_recv":
+		return fmt.Sprintf("vela_chan_try_recv(%s)", recv)
+	case "close":
+		fmt.Fprintf(sb, "    vela_chan_close(%s);\n", recv)
+		return "vela_unit()"
+	case "abs":
+		r := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", r, recv)
+		return fmt.Sprintf("vela_int((%s).as.i < 0 ? -(%s).as.i : (%s).as.i)", r, r, r)
+	case "display", "to_string":
+		return fmt.Sprintf("vela_to_string(%s)", recv)
+	case "debug":
+		return fmt.Sprintf("vela_debug(%s)", recv)
+	}
+	// UFCS fallback
+	if cn, ok := g.fnNames[method]; ok {
+		arr := g.tmp()
+		vals := []string{recv}
+		for _, a := range args {
+			vals = append(vals, g.emitExpr(sb, a.Value))
+		}
+		fmt.Fprintf(sb, "    VelaVal %s[] = {%s};\n", arr, strings.Join(vals, ", "))
+		return fmt.Sprintf("%s(NULL, %s, %d)", cn, arr, len(vals))
+	}
+	return "vela_unit()"
+}
+
+func (g *generator) emitMatch(sb *strings.Builder, x *ast.MatchExpr) string {
+	scrut := g.tmp()
+	res := g.tmp()
+	endLbl := "match_end_" + g.tmp()
+	sv := g.emitExpr(sb, x.Scrutinee)
+	fmt.Fprintf(sb, "    VelaVal %s = %s;\n", scrut, sv)
+	fmt.Fprintf(sb, "    VelaVal %s = vela_unit();\n", res)
+	for _, arm := range x.Arms {
+		g.pushScope()
+		cond := g.patCond(sb, arm.Pat, scrut)
+		fmt.Fprintf(sb, "    if (%s) {\n", cond)
+		g.emitBindPattern(sb, arm.Pat, scrut)
+		if arm.Guard != nil {
+			gv := g.emitExpr(sb, arm.Guard)
+			fmt.Fprintf(sb, "        if ((%s).as.b) {\n", gv)
+			bv := g.emitExpr(sb, arm.Body)
+			fmt.Fprintf(sb, "            %s = %s;\n            goto %s;\n        }\n", res, bv, endLbl)
+		} else {
+			bv := g.emitExpr(sb, arm.Body)
+			fmt.Fprintf(sb, "        %s = %s;\n        goto %s;\n", res, bv, endLbl)
+		}
+		sb.WriteString("    }\n")
+		g.popScope()
+	}
+	fmt.Fprintf(sb, "%s: ;\n", endLbl)
+	return res
+}
+
+func (g *generator) patCond(sb *strings.Builder, p ast.Pattern, scrut string) string {
+	switch x := p.(type) {
+	case *ast.WildPat, *ast.VarPat:
+		return "true"
+	case *ast.AsPat:
+		return g.patCond(sb, x.Pat, scrut)
+	case *ast.OrPat:
+		return "(" + g.patCond(sb, x.Left, scrut) + " || " + g.patCond(sb, x.Right, scrut) + ")"
+	case *ast.LitPat:
+		lv := g.emitExpr(sb, x.Value)
+		return fmt.Sprintf("vela_eq(%s, %s)", scrut, lv)
+	case *ast.TuplePat:
+		var parts []string
+		for i, el := range x.Elems {
+			c := g.patCond(sb, el, fmt.Sprintf("vela_extract(%s, %d)", scrut, i))
+			parts = append(parts, c)
+		}
+		if len(parts) == 0 {
+			return "true"
+		}
+		return "(" + strings.Join(parts, " && ") + ")"
+	case *ast.ListPat:
+		op := "=="
+		if x.HasRest {
+			op = ">="
+		}
+		parts := []string{fmt.Sprintf("((%s).kind == VELA_LIST && vela_len(%s).as.i %s %d)", scrut, scrut, op, len(x.Elems))}
+		for i, el := range x.Elems {
+			parts = append(parts, g.patCond(sb, el, fmt.Sprintf("vela_extract(%s, %d)", scrut, i)))
+		}
+		return "(" + strings.Join(parts, " && ") + ")"
+	case *ast.CtorPat:
+		tag := x.Name
+		if x.Qual != "" {
+			tag = x.Qual + "." + x.Name
+		}
+		tag = g.canonicalTag(tag)
+		parts := []string{fmt.Sprintf("vela_match_tag(%s, %s)", scrut, cStr(tag))}
+		fields := g.ctors[tag]
+		for i, f := range x.Fields {
+			idx := i
+			if f.Name != "" {
+				for j, fn := range fields {
+					if fn == f.Name {
+						idx = j
+						break
+					}
+				}
+			}
+			parts = append(parts, g.patCond(sb, f.Pat, fmt.Sprintf("vela_extract(%s, %d)", scrut, idx)))
+		}
+		return "(" + strings.Join(parts, " && ") + ")"
+	}
+	return "true"
+}
+
+func (g *generator) emitBindPattern(sb *strings.Builder, p ast.Pattern, val string) {
+	switch x := p.(type) {
+	case *ast.WildPat, *ast.LitPat:
+		return
+	case *ast.VarPat:
+		lv := g.declare(x.Name)
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", lv.cName, val)
+	case *ast.AsPat:
+		lv := g.declare(x.Name)
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", lv.cName, val)
+		g.emitBindPattern(sb, x.Pat, lv.cName)
+	case *ast.OrPat:
+		g.emitBindPattern(sb, x.Left, val)
+	case *ast.TuplePat:
+		tmp := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", tmp, val)
+		for i, el := range x.Elems {
+			g.emitBindPattern(sb, el, fmt.Sprintf("vela_extract(%s, %d)", tmp, i))
+		}
+	case *ast.ListPat:
+		tmp := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", tmp, val)
+		for i, el := range x.Elems {
+			g.emitBindPattern(sb, el, fmt.Sprintf("vela_extract(%s, %d)", tmp, i))
+		}
+		if x.HasRest && x.Rest != "_" {
+			lv := g.declare(x.Rest)
+			fmt.Fprintf(sb, "    VelaVal %s = vela_list_tail(%s, %d);\n", lv.cName, tmp, len(x.Elems))
+		}
+	case *ast.CtorPat:
+		tag := x.Name
+		if x.Qual != "" {
+			tag = x.Qual + "." + x.Name
+		}
+		tag = g.canonicalTag(tag)
+		fields := g.ctors[tag]
+		tmp := g.tmp()
+		fmt.Fprintf(sb, "    VelaVal %s = %s;\n", tmp, val)
+		for i, f := range x.Fields {
+			idx := i
+			if f.Name != "" {
+				for j, fn := range fields {
+					if fn == f.Name {
+						idx = j
+						break
+					}
+				}
+			}
+			g.emitBindPattern(sb, f.Pat, fmt.Sprintf("vela_extract(%s, %d)", tmp, idx))
+		}
+	}
+}
+
+func (g *generator) emitHandle(sb *strings.Builder, x *ast.HandleExpr) string {
+	ev := g.tmp()
+	res := g.tmp()
+	fmt.Fprintf(sb, "    VelaEvFrame %s = {0};\n", ev)
+	fmt.Fprintf(sb, "    %s.prev = vela_ev_top;\n", ev)
+	var retArm *ast.HandleArm
+	opIdx := 0
+	for i := range x.Arms {
+		arm := &x.Arms[i]
+		if arm.IsReturn {
+			retArm = arm
+			continue
+		}
+		resumes := countResumeCalls(arm.Body)
+		if resumes > 1 {
+			g.diags.Add(diag.Diagnostic{
+				Severity: diag.Error,
+				Code:     "E0501",
+				Message:  fmt.Sprintf("multi-shot effect handler '%s.%s' calls 'resume' %d times, which requires the Vela VM", arm.Effect, arm.Op, resumes),
+				Labels:   []diag.Label{{Span: arm.Span, Message: "multi-shot continuation", Primary: true}},
+				Hint:     "run with `vela run` for full multi-shot continuations, or use single-shot tail-resumptive/aborting style for `vela build`",
+			})
+			return "vela_unit()"
+		}
+		var params []ast.Param
+		for j, p := range arm.Params {
+			name := fmt.Sprintf("_harg%d", j)
+			if vp, ok := p.(*ast.VarPat); ok {
+				name = vp.Name
+			}
+			params = append(params, ast.Param{Name: name, Span: p.GetSpan()})
+		}
+		// For tail-resumptive resume(val), strip resume() wrapper so handler returns val directly via evidence vector!
+		body := stripTailResume(arm.Body)
+		cl := g.makeClosure(sb, params, body)
+		fmt.Fprintf(sb, "    %s.op_names[%d] = %s;\n", ev, opIdx, cStr(arm.Effect+"."+arm.Op))
+		fmt.Fprintf(sb, "    %s.arms[%d] = (VelaClosure*)(%s).as.obj;\n", ev, opIdx, cl)
+		fmt.Fprintf(sb, "    %s.is_abort[%d] = %t;\n", ev, opIdx, resumes == 0)
+		opIdx++
+	}
+	fmt.Fprintf(sb, "    %s.num_ops = %d;\n", ev, opIdx)
+	fmt.Fprintf(sb, "    vela_ev_top = &%s;\n", ev)
+	fmt.Fprintf(sb, "    VelaVal %s = vela_unit();\n", res)
+	fmt.Fprintf(sb, "    if (setjmp(%s.abort_jmp) == 0) {\n", ev)
+	bv := g.emitExpr(sb, x.Expr)
+	fmt.Fprintf(sb, "        %s = %s;\n", res, bv)
+	fmt.Fprintf(sb, "        vela_ev_top = %s.prev;\n", ev)
+	if retArm != nil {
+		var rparams []ast.Param
+		if len(retArm.Params) > 0 {
+			if vp, ok := retArm.Params[0].(*ast.VarPat); ok {
+				rparams = append(rparams, ast.Param{Name: vp.Name, Span: vp.Span})
+			}
+		}
+		rcl := g.makeClosure(sb, rparams, retArm.Body)
+		fmt.Fprintf(sb, "        %s = vela_call(%s, &%s, 1);\n", res, rcl, res)
+	}
+	fmt.Fprintf(sb, "    } else {\n")
+	fmt.Fprintf(sb, "        vela_ev_top = %s.prev;\n", ev)
+	fmt.Fprintf(sb, "        %s = %s.abort_val;\n", res, ev)
+	fmt.Fprintf(sb, "    }\n")
+	return res
+}
+
+func countResumeCalls(e ast.Expr) int {
+	if e == nil {
+		return 0
+	}
+	n := 0
+	switch x := e.(type) {
+	case *ast.CallExpr:
+		if id, ok := x.Callee.(*ast.IdentExpr); ok && id.Name == "resume" {
+			n++
+		}
+		n += countResumeCalls(x.Callee)
+		for _, a := range x.Args {
+			n += countResumeCalls(a.Value)
+		}
+	case *ast.BlockExpr:
+		for _, st := range x.Stmts {
+			switch s := st.(type) {
+			case *ast.LetStmt:
+				n += countResumeCalls(s.Value)
+			case *ast.AssignStmt:
+				n += countResumeCalls(s.Value)
+			case *ast.WhileStmt:
+				if countResumeCalls(s.Body) > 0 || countResumeCalls(s.Cond) > 0 {
+					n += 2 // loop can resume multiple times
+				}
+			case *ast.ForStmt:
+				if countResumeCalls(s.Body) > 0 || countResumeCalls(s.Iter) > 0 {
+					n += 2 // loop can resume multiple times
+				}
+			case *ast.ExprStmt:
+				n += countResumeCalls(s.Expr)
+			}
+		}
+	case *ast.IfExpr:
+		n += countResumeCalls(x.Cond) + countResumeCalls(x.Then) + countResumeCalls(x.Else)
+	case *ast.BinaryExpr:
+		n += countResumeCalls(x.Left) + countResumeCalls(x.Right)
+	case *ast.MatchExpr:
+		n += countResumeCalls(x.Scrutinee)
+		for _, arm := range x.Arms {
+			n += countResumeCalls(arm.Body)
+		}
+	}
+	return n
+}
+
+func stripTailResume(e ast.Expr) ast.Expr {
+	switch x := e.(type) {
+	case *ast.CallExpr:
+		if id, ok := x.Callee.(*ast.IdentExpr); ok && id.Name == "resume" && len(x.Args) == 1 {
+			return x.Args[0].Value
+		}
+	case *ast.BlockExpr:
+		if len(x.Stmts) > 0 {
+			out := *x
+			out.Stmts = append([]ast.Stmt(nil), x.Stmts...)
+			if last, ok := out.Stmts[len(out.Stmts)-1].(*ast.ExprStmt); ok {
+				out.Stmts[len(out.Stmts)-1] = &ast.ExprStmt{Expr: stripTailResume(last.Expr), Span: last.Span}
+			}
+			return &out
+		}
+	}
+	return e
+}
+
+func (g *generator) canonicalTag(name string) string {
+	for tag := range g.ctors {
+		if tag == name {
+			return tag
+		}
+	}
+	for tag := range g.ctors {
+		if strings.HasSuffix(tag, "."+name) {
+			return tag
+		}
+	}
+	return name
+}
+
+var nonIdent = regexp.MustCompile(`[^a-zA-Z0-9_]+`)
+
+func sanitize(s string) string {
+	return nonIdent.ReplaceAllString(s, "_")
+}
+
+func cStr(s string) string {
+	var sb strings.Builder
+	sb.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch ch {
+		case '\\':
+			sb.WriteString("\\\\")
+		case '"':
+			sb.WriteString("\\\"")
+		case '\n':
+			sb.WriteString("\\n")
+		case '\r':
+			sb.WriteString("\\r")
+		case '\t':
+			sb.WriteString("\\t")
+		default:
+			sb.WriteByte(ch)
+		}
+	}
+	sb.WriteByte('"')
+	return sb.String()
+}

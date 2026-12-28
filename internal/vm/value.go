@@ -1,0 +1,336 @@
+// Package vm executes Vela bytecode with a segmented-stack VM supporting
+// true multi-shot algebraic effect continuations and goroutine-backed
+// structured concurrency.
+package vm
+
+import (
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+
+	"vela/internal/bytecode"
+)
+
+// Kind identifies the runtime tag of a Value.
+type Kind byte
+
+const (
+	KindUnit Kind = iota
+	KindInt
+	KindFloat
+	KindBool
+	KindChar
+	KindString
+	KindList
+	KindMap
+	KindCtor
+	KindTuple
+	KindClosure
+	KindBuiltin
+	KindCont
+	KindScope
+	KindTask
+	KindChan
+)
+
+// Value is a tagged immutable runtime value in the Vela VM.
+type Value struct {
+	Kind    Kind
+	Int     int64
+	Float   float64
+	Bool    bool
+	Char    rune
+	Str     string
+	List    []Value
+	Map     *VMap
+	Ctor    *VCtor
+	Tuple   []Value
+	Closure *Closure
+	Builtin *BuiltinFn
+	Cont    *Continuation
+	Scope   *TaskScope
+	Task    *TaskHandle
+	Chan    *VChan
+}
+
+// Cell is a mutable slot wrapper allowing closures and handler arms to share lexical `let mut` bindings.
+type Cell struct {
+	Val Value
+}
+
+// VCtor represents an algebraic sum variant, record instance, or distinct newtype value.
+type VCtor struct {
+	Tag    string
+	Fields []Value
+}
+
+// VMap is an immutable-interface map using structural string keys for arbitrary Vela keys.
+type VMap struct {
+	Keys []Value
+	Vals map[string]Value
+	RawK map[string]Value
+}
+
+func NewMap() *VMap {
+	return &VMap{Vals: map[string]Value{}, RawK: map[string]Value{}}
+}
+
+func (m *VMap) Clone() *VMap {
+	nm := &VMap{
+		Keys: append([]Value(nil), m.Keys...),
+		Vals: make(map[string]Value, len(m.Vals)),
+		RawK: make(map[string]Value, len(m.RawK)),
+	}
+	for k, v := range m.Vals {
+		nm.Vals[k] = v
+		nm.RawK[k] = m.RawK[k]
+	}
+	return nm
+}
+
+func MapKey(v Value) string {
+	switch v.Kind {
+	case KindInt:
+		return fmt.Sprintf("i:%d", v.Int)
+	case KindFloat:
+		return fmt.Sprintf("f:%g", v.Float)
+	case KindBool:
+		return fmt.Sprintf("b:%t", v.Bool)
+	case KindChar:
+		return fmt.Sprintf("c:%d", v.Char)
+	case KindString:
+		return "s:" + v.Str
+	case KindCtor:
+		var parts []string
+		for _, f := range v.Ctor.Fields {
+			parts = append(parts, MapKey(f))
+		}
+		return "k:" + v.Ctor.Tag + "(" + strings.Join(parts, ",") + ")"
+	case KindTuple:
+		var parts []string
+		for _, el := range v.Tuple {
+			parts = append(parts, MapKey(el))
+		}
+		return "t:(" + strings.Join(parts, ",") + ")"
+	default:
+		return v.Display()
+	}
+}
+
+// Closure pairs a compiled bytecode Function with its captured upvalue cells.
+type Closure struct {
+	Fn     *bytecode.Function
+	Upvals []*Cell
+}
+
+// BuiltinFn is a Go-backed intrinsic function or bound method.
+type BuiltinFn struct {
+	Name string
+	Fn   func(vm *VM, args []Value) (Value, error)
+}
+
+// Continuation captures a delimited execution slice for deep algebraic effect handling.
+type Continuation struct {
+	Frames   []Frame
+	Stack    []Value
+	Handlers []HandlerFrame
+	Arms     map[string]*Closure
+	RetArm   *Closure
+}
+
+// HandlerFrame sits on the VM handler stack while executing inside `handle`.
+type HandlerFrame struct {
+	FrameIdx int // frame index where OpPushHandle ran (below the thunk)
+	StackLen int // value stack length before the thunk frame was pushed
+	Arms     map[string]*Closure
+	RetArm   *Closure
+}
+
+// Frame is a single bytecode activation record.
+type Frame struct {
+	Closure *Closure
+	IP      int
+	Base    int // base index into VM value stack
+	Cells   []*Cell
+}
+
+// TaskScope tracks goroutines spawned inside a `scope s:` block.
+type TaskScope struct {
+	wg sync.WaitGroup
+}
+
+// TaskHandle holds the result of a spawned concurrent task.
+type TaskHandle struct {
+	done chan struct{}
+	val  Value
+	err  error
+}
+
+// VChan is a typed concurrent message channel.
+type VChan struct {
+	ch chan Value
+}
+
+// Constructors
+func UnitVal() Value                 { return Value{Kind: KindUnit} }
+func IntVal(n int64) Value           { return Value{Kind: KindInt, Int: n} }
+func FloatVal(f float64) Value       { return Value{Kind: KindFloat, Float: f} }
+func BoolVal(b bool) Value           { return Value{Kind: KindBool, Bool: b} }
+func CharVal(r rune) Value           { return Value{Kind: KindChar, Char: r} }
+func StrVal(s string) Value          { return Value{Kind: KindString, Str: s} }
+func ListVal(xs []Value) Value       { return Value{Kind: KindList, List: xs} }
+func MapVal(m *VMap) Value           { return Value{Kind: KindMap, Map: m} }
+func TupleVal(xs []Value) Value      { return Value{Kind: KindTuple, Tuple: xs} }
+func ClosureVal(c *Closure) Value    { return Value{Kind: KindClosure, Closure: c} }
+func CtorVal(tag string, fields ...Value) Value {
+	return Value{Kind: KindCtor, Ctor: &VCtor{Tag: tag, Fields: fields}}
+}
+
+// Equal performs structural deep equality across all Vela values.
+func Equal(a, b Value) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case KindUnit:
+		return true
+	case KindInt:
+		return a.Int == b.Int
+	case KindFloat:
+		return math.Float64bits(a.Float) == math.Float64bits(b.Float) || a.Float == b.Float
+	case KindBool:
+		return a.Bool == b.Bool
+	case KindChar:
+		return a.Char == b.Char
+	case KindString:
+		return a.Str == b.Str
+	case KindList:
+		if len(a.List) != len(b.List) {
+			return false
+		}
+		for i := range a.List {
+			if !Equal(a.List[i], b.List[i]) {
+				return false
+			}
+		}
+		return true
+	case KindTuple:
+		if len(a.Tuple) != len(b.Tuple) {
+			return false
+		}
+		for i := range a.Tuple {
+			if !Equal(a.Tuple[i], b.Tuple[i]) {
+				return false
+			}
+		}
+		return true
+	case KindMap:
+		if len(a.Map.Vals) != len(b.Map.Vals) {
+			return false
+		}
+		for k, va := range a.Map.Vals {
+			vb, ok := b.Map.Vals[k]
+			if !ok || !Equal(va, vb) {
+				return false
+			}
+		}
+		return true
+	case KindCtor:
+		if a.Ctor.Tag != b.Ctor.Tag || len(a.Ctor.Fields) != len(b.Ctor.Fields) {
+			return false
+		}
+		for i := range a.Ctor.Fields {
+			if !Equal(a.Ctor.Fields[i], b.Ctor.Fields[i]) {
+				return false
+			}
+		}
+		return true
+	case KindClosure:
+		return a.Closure == b.Closure
+	default:
+		return false
+	}
+}
+
+// Display renders a human-readable string representation of v.
+func (v Value) Display() string {
+	switch v.Kind {
+	case KindUnit:
+		return "()"
+	case KindInt:
+		return fmt.Sprintf("%d", v.Int)
+	case KindFloat:
+		return fmt.Sprintf("%g", v.Float)
+	case KindBool:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	case KindChar:
+		return string(v.Char)
+	case KindString:
+		return v.Str
+	case KindList:
+		parts := make([]string, len(v.List))
+		for i, el := range v.List {
+			parts[i] = el.Debug()
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case KindTuple:
+		parts := make([]string, len(v.Tuple))
+		for i, el := range v.Tuple {
+			parts[i] = el.Debug()
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
+	case KindMap:
+		keys := make([]string, 0, len(v.Map.Vals))
+		for k := range v.Map.Vals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, v.Map.RawK[k].Debug()+": "+v.Map.Vals[k].Debug())
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	case KindCtor:
+		if len(v.Ctor.Fields) == 0 {
+			return v.Ctor.Tag
+		}
+		if len(v.Ctor.Fields) == 1 && !strings.Contains(v.Ctor.Tag, ".") {
+			return v.Ctor.Fields[0].Display()
+		}
+		parts := make([]string, len(v.Ctor.Fields))
+		for i, f := range v.Ctor.Fields {
+			parts[i] = f.Debug()
+		}
+		return v.Ctor.Tag + "(" + strings.Join(parts, ", ") + ")"
+	case KindClosure:
+		return fmt.Sprintf("<fn %s>", v.Closure.Fn.Name)
+	case KindBuiltin:
+		return fmt.Sprintf("<builtin %s>", v.Builtin.Name)
+	case KindCont:
+		return "<continuation>"
+	case KindScope:
+		return "<scope>"
+	case KindTask:
+		return "<task>"
+	case KindChan:
+		return "<chan>"
+	}
+	return "()"
+}
+
+// Debug renders a quoted developer-friendly string representation of v.
+func (v Value) Debug() string {
+	switch v.Kind {
+	case KindString:
+		return fmt.Sprintf("%q", v.Str)
+	case KindChar:
+		return fmt.Sprintf("'%c'", v.Char)
+	default:
+		return v.Display()
+	}
+}

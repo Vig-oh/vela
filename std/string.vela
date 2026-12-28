@@ -1,0 +1,43 @@
+/// String utilities built on top of Vela's core UTF-8 string primitives.
+
+/// Returns true if `s` is empty.
+pub fn is_empty(s: String) -> Bool = s.len() == 0
+
+/// Repeats `s` `n` times.
+pub fn repeat(s: String, n: Int) -> String:
+    let mut out = ""
+    let mut i = 0
+    while i < n:
+        out = out + s
+        i += 1
+    out
+
+/// Joins a list of strings with `sep`.
+pub fn join(parts: List[String], sep: String) -> String:
+    let mut out = ""
+    let mut first = true
+    for p in parts:
+        if !first:
+            out = out + sep
+        first = false
+        out = out + p
+    out
+
+/// Splits `s` on single-character or substring separator `sep`.
+pub fn split(s: String, sep: String) -> List[String] = s.split(sep)
+
+/// Trims leading and trailing ASCII whitespace.
+pub fn trim(s: String) -> String = s.trim()
+
+/// Converts ASCII letters to lowercase.
+pub fn lower(s: String) -> String = s.lower()
+
+/// Converts ASCII letters to uppercase.
+pub fn upper(s: String) -> String = s.upper()
+
+test "string helpers":
+    assert(is_empty(""))
+    assert_eq(repeat("ab", 3), "ababab")
+    assert_eq(join(["a", "b", "c"], "-"), "a-b-c")
+    assert_eq(trim("  vela  "), "vela")
+    assert_eq(lower("VeLa"), "vela")

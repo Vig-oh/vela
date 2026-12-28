@@ -1,0 +1,214 @@
+# Vela
+
+**Clear as prose. Proven by the compiler. Fast as native code.**
+
+[![CI](https://github.com/Vig-oh/vela/actions/workflows/ci.yml/badge.svg)](https://github.com/Vig-oh/vela/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/toolchain-Go%201.26%2B%20(zero%20deps)-00ADD8)](go.mod)
+[![Backend](https://img.shields.io/badge/native%20backend-C99%20%2B%20GCC-A8B9CC)](internal/codegen/c/codegen.go)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+**Vela** (`.vela`) is a statically typed, expression-oriented, indentation-clean programming language built around one cohesive goal: **write code that reads like pseudocode, while letting the compiler rule out whole classes of bugs — with a complete single-binary toolchain out of the box.**
+
+---
+
+## Why Vela?
+
+- **Zero-ceremony readability:** Expression-oriented syntax, significant indentation with `:`, `=` shorthand for single-expression functions, pipelines (`|>`), built-in string interpolation (`"hi {name}"`), and first-class `///` doc comments.
+- **Make illegal states unrepresentable:** Algebraic sum types, named records with spread updates (`Account(..acc, balance: ...)`), `distinct` newtypes, no `null`, no exceptions, Maranget-style exhaustive `match` checking, and optional `requires`/`ensures` contracts.
+- **Hindley-Milner inference + traits:** Bidirectional type inference (including pipeline lambda hints), static-dispatch `trait`/`impl`, UFCS method resolution, and `@derive(Eq, Ord, Display, Debug, Hash)`.
+- **First-class algebraic effects (`! {Store, Log}`):** Set-based Rémy-style effect rows unify pure-by-default APIs, dependency injection, testing mocks, aborting errors, and multi-shot backtracking (in the VM). Private `fn`s infer effects automatically; `pub fn`s default to **pure** and print the exact `! {...}` annotation to add if effects are used.
+- **Fearless structured concurrency:** `scope s:` + `s.spawn(...)` + typed `Chan[T]` with **no `async`/`await` coloring** and compile-time rejection of mutable captures across tasks (`E0330`).
+- **Dual execution backends:**
+  - **Bytecode VM** (`vela run`) — instant startup, REPL, and true **multi-shot** deep delimited continuations.
+  - **Native C99 backend** (`vela build`) — compiles via GCC to standalone native executables with deterministic atomic-aware reference counting, **Perceus-style `rc == 1` FBIP in-place reuse**, evidence-passing tail-resumptive effects, `setjmp`/`longjmp` aborting handlers, and POSIX `pthreads`.
+- **One zero-dependency binary:** `run`, `check`, `build`, `fmt`, `test`, `doc`, `repl`, `disasm`, and `lsp` — plus a zero-`npm`-dependency **VS Code extension**.
+
+---
+
+## Vela at a Glance
+
+```vela
+type UserId = distinct Int
+
+type AppError:
+    NotFound(id: UserId)
+    InvalidAmount(amount: Int)
+
+effect Log:
+    fn info(msg: String) -> Unit
+
+effect Store[K, V]:
+    fn get(key: K) -> Option[V]
+    fn put(key: K, val: V) -> Unit
+
+/// Pure by default — no `!` means zero hidden I/O, state, or randomness.
+pub fn paid_revenue(orders: List[Order]) -> Int =
+    orders
+        |> filter(o => o.paid)
+        |> map(o => o.total)
+        |> sum
+
+/// Explicit effect row + contracts verified in debug/test builds (stripped with `--release`).
+pub fn charge(id: UserId, amount: Int) -> Result[Int, AppError] ! {Store[UserId, Int], Log}
+    requires amount > 0
+    ensures r => match r:
+        Ok(bal): bal >= 0
+        Err(_): true
+:
+    let bal = Store.get(id) ?? return Err(AppError.NotFound(id))
+    if amount > bal:
+        return Err(AppError.InvalidAmount(amount))
+    let next = bal - amount
+    Store.put(id, next)
+    Log.info("charged {amount} from user {id}")
+    Ok(next)
+
+/// Inline tests swap real effects for in-memory handlers in a few lines.
+test "charge updates balance and logs once":
+    let mut logs: List[String] = []
+    let mut db = {UserId(1): 100}
+    let res = handle charge(UserId(1), 40):
+        Store.get(k) => resume(db.get(k))
+        Store.put(k, v) =>
+            db = db.insert(k, v)
+            resume(())
+        Log.info(msg) =>
+            logs = logs.push(msg)
+            resume(())
+    assert_eq(res, Ok(60))
+    assert_eq(logs.len(), 1)
+```
+
+---
+
+## Benchmarks
+
+Measured locally on Linux `x86_64` (4 cores, Go 1.26.1, GCC 13.3.0):
+
+### `fib(28)` + 5,000 list pushes
+| Runtime | Time | Notes |
+| :--- | :--- | :--- |
+| **Vela VM** (`vela run`) | `~2,772ms` | Stack bytecode VM; copies slices on `list.push` |
+| **Python 3.12** | `73ms` | CPython interpreter |
+| **Vela native** (`vela build --release`) | **`20ms`** | **3.6× faster than Python 3.12**, **~138× faster than the VM** (`rc == 1` FBIP reuse) |
+| **Raw C** (`gcc -O3`) | `2ms` | Theoretical ceiling (unboxed registers) |
+
+### Pure CPU (`primes < 200,000` and recursive `fib(38)`)
+| Benchmark | Vela native (`-O3`) | Rust (`-O`) | Gap |
+| :--- | :--- | :--- | :--- |
+| Count primes `< 200,000` (`17,984`) | `0.114s` | `0.038s` | 3.0× slower |
+| Recursive `fib(38)` (`39,088,169`) | `2.570s` | `0.250s` | 10.3× slower |
+
+*Why the remaining gap to C/Rust?* Values are currently boxed in a tagged `VelaVal` union and passed via a `VelaVal _args[]` array on every call. Unboxed `int64_t`/`double`/`bool` specialization in [`internal/codegen/c/codegen.go`](internal/codegen/c/codegen.go) is on the roadmap.
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Go 1.26+**
+- **GCC** (for `vela build` native binaries)
+- **Python 3** (optional, to package the `.vsix` VS Code extension)
+
+### Build & Install
+```bash
+git clone https://github.com/Vig-oh/vela.git
+cd vela
+
+# Build ./vela
+make build
+
+# Install vela to ~/.local/bin and the VS Code extension into VS Code
+make install
+```
+
+### Try the Showcases
+```bash
+# 8-Queens solved in 92 solutions via a custom multi-shot algebraic effect
+./vela run examples/backtrack_nqueens.vela
+
+# Capability-based dependency injection & mocking
+./vela run examples/todo_effects.vela
+
+# Pure-Vela JSON parser, query, and serializer
+./vela run examples/json_tool.vela
+
+# Parallel word frequency counter (goroutines on VM, pthreads when built natively)
+./vela build examples/concurrent_wordfreq.vela -o wordfreq --release
+./wordfreq
+
+# Run all inline tests across std/ and examples/
+./vela test std/ examples/
+
+# Interactive REPL (:type, :effects, :disasm, :load)
+./vela repl
+```
+
+---
+
+## Unified Toolchain
+
+| Command | Purpose |
+| :--- | :--- |
+| `vela run <file.vela> [-- args]` | Run on the bytecode VM (supports full multi-shot effects) |
+| `vela check <file\|dir...>` | Type-check, effect-check, and verify match exhaustiveness |
+| `vela build <file.vela> [-o out] [--release\|--sanitize\|--emit-c]` | Compile to a standalone native binary via C99 + GCC |
+| `vela fmt <file\|dir...> [--check]` | Canonical comment-preserving AST formatter |
+| `vela test [path...] [--filter str]` | Run inline `test "..."` blocks in parallel |
+| `vela doc <file.vela> [--html]` | Generate Markdown or standalone HTML API documentation |
+| `vela repl` | Interactive REPL with `:type`, `:effects`, and `:disasm` |
+| `vela disasm <file.vela>` | Disassemble compiled bytecode |
+| `vela lsp` | Language Server Protocol server over stdio |
+
+See [`docs/CLI_AND_EDITOR.md`](docs/CLI_AND_EDITOR.md) for all flags and VS Code setup.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    SRC[".vela + std/"] --> FE["Lexer + Parser"]
+    FE --> AST["AST"]
+    AST --> DX["fmt / docgen"]
+    AST --> TC["Resolve + HM Types + Effect Rows + Exhaustiveness"]
+    TC --> LSP["vela lsp"]
+    TC --> VM["Bytecode + Deep-Continuation VM"]
+    TC --> CC["C99 Backend + GCC + RC/FBIP Runtime"]
+```
+
+Read the full breakdown in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+---
+
+## Documentation
+
+- [Guided Tour (`docs/TOUR.md`)](docs/TOUR.md) — Hello World, loops, timers, ADTs, algebraic effects, concurrency
+- [Language Specification (`docs/SPEC.md`)](docs/SPEC.md) — Formal EBNF grammar, precedence, effect rows, memory model
+- [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — Compiler pipeline, VM continuations, C99 RC/FBIP runtime
+- [Standard Library (`docs/STDLIB.md`)](docs/STDLIB.md) — All 15 embedded `std/*.vela` modules
+- [CLI & VS Code Extension (`docs/CLI_AND_EDITOR.md`)](docs/CLI_AND_EDITOR.md) — Command reference and editor setup
+- [Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md) & [Changelog (`CHANGELOG.md`)](CHANGELOG.md)
+
+---
+
+## Verification & CI
+
+```bash
+go test -race ./...
+make check-all
+./vela test std/ examples/
+make diff-test
+ASAN_OPTIONS=detect_leaks=0 make asan-test
+```
+
+### Current Known Limitations (Honest Notes)
+- **Native LeakSanitizer:** Zero memory corruptions or undefined behavior under ASan/UBSan. Full LSan currently reports short-lived un-released C99 expression temporaries (~1 KB on small example binaries); per-statement temporary cleanup is planned for `v1.1`.
+- **Multi-shot continuations:** Supported natively on the Vela VM (`vela run`); the C99 native backend targets tail-resumptive (evidence passing) and aborting (`setjmp`/`longjmp`) handlers and emits `E0501` clearly for multi-shot handlers (including `resume` inside loops).
+- **Primitive unboxing:** Native codegen still boxes `Int`/`Float`/`Bool` in `VelaVal` structs; unboxing monomorphic calls is the next major speed upgrade.
+
+---
+
+## License
+
+[MIT](LICENSE)

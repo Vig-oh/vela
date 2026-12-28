@@ -1,0 +1,14 @@
+/// Immutable set utilities backed by Map[T, Bool].
+
+/// Converts a list into a deduplicated list preserving first-seen order.
+pub fn unique[T](xs: List[T]) -> List[T]:
+    let mut seen: Map[T, Bool] = {}
+    let mut out: List[T] = []
+    for x in xs:
+        if !seen.contains(x):
+            seen = seen.insert(x, true)
+            out = out.push(x)
+    out
+
+test "set unique":
+    assert_eq(unique([1, 2, 1, 3, 2, 4]), [1, 2, 3, 4])

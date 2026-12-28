@@ -1,0 +1,7 @@
+/// Randomness capability helpers using the `Rand` algebraic effect.
+
+/// Returns a pseudo-random integer in `[0, max)`.
+pub fn int(max: Int) -> Int ! Rand = Rand.int(max)
+
+/// Returns a deterministic LCG next seed (pure, great for reproducible property checks).
+pub fn lcg_next(seed: Int) -> Int = (seed * 6364136223846793005 + 1442695040888963407) % 9223372036854775807

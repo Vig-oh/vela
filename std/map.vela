@@ -1,0 +1,19 @@
+/// Map helpers supplementing built-in Map[K, V] methods.
+
+/// Returns the value for `key`, or `fallback` if absent.
+pub fn get_or[K, V](m: Map[K, V], key: K, fallback: V) -> V = m.get(key) ?? fallback
+
+/// Returns true if `key` exists in `m`.
+pub fn has[K, V](m: Map[K, V], key: K) -> Bool = m.contains(key)
+
+/// Increments an integer counter stored under `key`.
+pub fn bump[K](m: Map[K, Int], key: K, delta: Int) -> Map[K, Int]:
+    let cur = m.get(key) ?? 0
+    m.insert(key, cur + delta)
+
+test "map helpers":
+    let m = {"a": 1} |> bump("a", 2) |> bump("b", 5)
+    assert_eq(get_or(m, "a", 0), 3)
+    assert_eq(get_or(m, "b", 0), 5)
+    assert(has(m, "a"))
+    assert(!has(m, "c"))

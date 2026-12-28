@@ -1,0 +1,7 @@
+/// Time capability helpers using the `Clock` algebraic effect.
+
+/// Returns current Unix time in milliseconds.
+pub fn now_ms() -> Int ! Clock = Clock.now_ms()
+
+/// Suspends the current task for `ms` milliseconds.
+pub fn sleep_ms(ms: Int) -> Unit ! Clock = Clock.sleep_ms(ms)

@@ -1,0 +1,196 @@
+/// Pure-Vela JSON value type, recursive-descent parser, and formatter.
+
+/// Represents any valid JSON value.
+pub type Json:
+    Null
+    Bool(Bool)
+    Num(Float)
+    Str(String)
+    Arr(List[Json])
+    Obj(Map[String, Json])
+
+fn skip_ws(src: String, start: Int) -> Int:
+    let mut i = start
+    let n = src.len()
+    while i < n:
+        let ch = src.char_at(i)
+        if ch == " " || ch == "\n" || ch == "\r" || ch == "\t":
+            i += 1
+        else:
+            break
+    i
+
+fn starts_with_at(src: String, pos: Int, needle: String) -> Bool:
+    let nlen = needle.len()
+    if pos + nlen > src.len():
+        return false
+    src.slice(pos, pos + nlen) == needle
+
+fn parse_string(src: String, start: Int) -> Result[(String, Int), String]:
+    let mut i = start + 1
+    let mut out = ""
+    let n = src.len()
+    while i < n:
+        let ch = src.char_at(i)
+        if ch == "\"":
+            return Ok((out, i + 1))
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                return Err("unterminated escape sequence in JSON string")
+            let esc = src.char_at(i)
+            let decoded = match esc:
+                "n": "\n"
+                "r": "\r"
+                "t": "\t"
+                "\"": "\""
+                "\\": "\\"
+                "/": "/"
+                other: other
+            out = out + decoded
+            i += 1
+        else:
+            out = out + ch
+            i += 1
+    Err("unterminated JSON string")
+
+fn is_num_char(ch: String) -> Bool:
+    (ch >= "0" && ch <= "9") || ch == "-" || ch == "+" || ch == "." || ch == "e" || ch == "E"
+
+fn parse_number(src: String, start: Int) -> Result[(Json, Int), String]:
+    let mut i = start
+    let n = src.len()
+    while i < n && is_num_char(src.char_at(i)):
+        i += 1
+    let raw = src.slice(start, i)
+    match parse_float(raw):
+        Ok(v): Ok((Json.Num(v), i))
+        Err(e): Err("invalid JSON number '{raw}': {e}")
+
+fn parse_array(src: String, start: Int) -> Result[(Json, Int), String]:
+    let mut i = skip_ws(src, start + 1)
+    let mut items: List[Json] = []
+    if i < src.len() && src.char_at(i) == "]":
+        return Ok((Json.Arr(items), i + 1))
+    while i < src.len():
+        let (val, next) = parse_value(src, i)?
+        items = items.push(val)
+        i = skip_ws(src, next)
+        if i >= src.len():
+            return Err("unterminated JSON array")
+        let sep = src.char_at(i)
+        if sep == "]":
+            return Ok((Json.Arr(items), i + 1))
+        if sep != ",":
+            return Err("expected ',' or ']' in JSON array at index {i}")
+        i = skip_ws(src, i + 1)
+    Err("unterminated JSON array")
+
+fn parse_object(src: String, start: Int) -> Result[(Json, Int), String]:
+    let mut i = skip_ws(src, start + 1)
+    let mut entries: Map[String, Json] = {}
+    if i < src.len() && src.char_at(i) == "}":
+        return Ok((Json.Obj(entries), i + 1))
+    while i < src.len():
+        if src.char_at(i) != "\"":
+            return Err("expected string key in JSON object at index {i}")
+        let (key, after_key) = parse_string(src, i)?
+        i = skip_ws(src, after_key)
+        if i >= src.len() || src.char_at(i) != ":":
+            return Err("expected ':' after key '{key}' in JSON object")
+        let (val, after_val) = parse_value(src, skip_ws(src, i + 1))?
+        entries = entries.insert(key, val)
+        i = skip_ws(src, after_val)
+        if i >= src.len():
+            return Err("unterminated JSON object")
+        let sep = src.char_at(i)
+        if sep == "}":
+            return Ok((Json.Obj(entries), i + 1))
+        if sep != ",":
+            return Err("expected ',' or '}' in JSON object at index {i}")
+        i = skip_ws(src, i + 1)
+    Err("unterminated JSON object")
+
+fn parse_value(src: String, start: Int) -> Result[(Json, Int), String]:
+    let i = skip_ws(src, start)
+    if i >= src.len():
+        return Err("unexpected end of JSON input")
+    let ch = src.char_at(i)
+    if ch == "\"":
+        let (s, next) = parse_string(src, i)?
+        Ok((Json.Str(s), next))
+    else if ch == "[":
+        parse_array(src, i)
+    else if ch == "\{":
+        parse_object(src, i)
+    else if starts_with_at(src, i, "true"):
+        Ok((Json.Bool(true), i + 4))
+    else if starts_with_at(src, i, "false"):
+        Ok((Json.Bool(false), i + 5))
+    else if starts_with_at(src, i, "null"):
+        Ok((Json.Null, i + 4))
+    else if is_num_char(ch):
+        parse_number(src, i)
+    else:
+        Err("unexpected character '{ch}' at index {i}")
+
+/// Parses a JSON document string into a typed `Json` value.
+pub fn parse(src: String) -> Result[Json, String]:
+    let (val, next) = parse_value(src, 0)?
+    let end = skip_ws(src, next)
+    if end != src.len():
+        return Err("trailing input at index {end}")
+    Ok(val)
+
+fn escape_json(s: String) -> String:
+    let mut out = "\""
+    let mut i = 0
+    while i < s.len():
+        let ch = s.char_at(i)
+        let part = match ch:
+            "\"": "\\\""
+            "\\": "\\\\"
+            "\n": "\\n"
+            "\r": "\\r"
+            "\t": "\\t"
+            other: other
+        out = out + part
+        i += 1
+    out + "\""
+
+/// Serializes a `Json` value to a compact JSON string.
+pub fn stringify(val: Json) -> String = match val:
+    Json.Null: "null"
+    Json.Bool(b): if b: "true" else: "false"
+    Json.Num(n): to_string(n)
+    Json.Str(s): escape_json(s)
+    Json.Arr(xs):
+        let mut out = "["
+        let mut first = true
+        for x in xs:
+            if !first:
+                out = out + ","
+            first = false
+            out = out + stringify(x)
+        out + "]"
+    Json.Obj(m):
+        let mut out = "\{"
+        let mut first = true
+        for k in m.keys():
+            if !first:
+                out = out + ","
+            first = false
+            let v = m.get(k) ?? Json.Null
+            out = out + escape_json(k) + ":" + stringify(v)
+        out + "}"
+
+test "json roundtrip":
+    let raw = "\{\"name\": \"Vela\", \"year\": 2026, \"tags\": [\"effects\", \"fast\"], \"ok\": true}"
+    let parsed = parse(raw)
+    assert(parsed.is_ok())
+    match parsed:
+        Ok(Json.Obj(m)):
+            assert_eq(m.get("name"), Some(Json.Str("Vela")))
+            assert_eq(m.get("ok"), Some(Json.Bool(true)))
+        _:
+            assert(false)

@@ -1,0 +1,83 @@
+/// Pure functional list utilities with effect-polymorphic higher-order helpers.
+
+/// Maps each element through `f`, preserving `f`'s effect row.
+pub fn map[A, B, e](xs: List[A], f: fn(A) -> B ! e) -> List[B] ! e:
+    let mut out: List[B] = []
+    for x in xs:
+        out = out.push(f(x))
+    out
+
+/// Keeps only elements satisfying `pred`, preserving `pred`'s effect row.
+pub fn filter[A, e](xs: List[A], pred: fn(A) -> Bool ! e) -> List[A] ! e:
+    let mut out: List[A] = []
+    for x in xs:
+        if pred(x):
+            out = out.push(x)
+    out
+
+/// Folds a list left-to-right starting from `init`.
+pub fn fold[A, B, e](xs: List[A], init: B, f: fn(B, A) -> B ! e) -> B ! e:
+    let mut acc = init
+    for x in xs:
+        acc = f(acc, x)
+    acc
+
+/// Returns the sum of all integers in `xs`.
+pub fn sum(xs: List[Int]) -> Int:
+    let mut total = 0
+    for x in xs:
+        total += x
+    total
+
+/// Returns the first element matching `pred`, or `None`.
+pub fn find[A, e](xs: List[A], pred: fn(A) -> Bool ! e) -> Option[A] ! e:
+    for x in xs:
+        if pred(x):
+            return Some(x)
+    None
+
+/// Returns true if any element satisfies `pred`.
+pub fn any[A, e](xs: List[A], pred: fn(A) -> Bool ! e) -> Bool ! e:
+    for x in xs:
+        if pred(x):
+            return true
+    false
+
+/// Returns true if every element satisfies `pred`.
+pub fn all[A, e](xs: List[A], pred: fn(A) -> Bool ! e) -> Bool ! e:
+    for x in xs:
+        if !pred(x):
+            return false
+    true
+
+/// Reverses a list without mutating the original.
+pub fn reverse[A](xs: List[A]) -> List[A]:
+    let mut out: List[A] = []
+    let mut i = xs.len() - 1
+    while i >= 0:
+        out = out.push(xs[i])
+        i -= 1
+    out
+
+/// Returns the first element or `None` if empty.
+pub fn first[A](xs: List[A]) -> Option[A]:
+    if xs.len() == 0: None
+    else: Some(xs[0])
+
+/// Flattens a list of lists one level deep.
+pub fn flatten[A](xss: List[List[A]]) -> List[A]:
+    let mut out: List[A] = []
+    for xs in xss:
+        for x in xs:
+            out = out.push(x)
+    out
+
+test "list pipeline helpers":
+    let nums = [1, 2, 3, 4, 5]
+    let doubled = nums |> filter(x => x % 2 == 0) |> map(x => x * 10)
+    assert_eq(doubled, [20, 40])
+    assert_eq(sum(doubled), 60)
+    assert_eq(reverse([1, 2, 3]), [3, 2, 1])
+    assert_eq(first(nums), Some(1))
+    assert(any(nums, x => x == 3))
+    assert(all(nums, x => x > 0))

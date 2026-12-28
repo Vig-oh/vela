@@ -1,0 +1,13 @@
+/// Deterministic property-checking helpers for inline `test` blocks.
+
+/// Runs `prop` for `trials` pseudo-random integers drawn from a fixed seed.
+pub fn forall_int(trials: Int, max: Int, prop: fn(Int) -> Bool) -> Unit:
+    let mut seed = 424242
+    let mut i = 0
+    while i < trials:
+        seed = (seed * 1103515245 + 12345) % 2147483647
+        let val = if seed < 0: -seed else: seed
+        let n = val % max
+        if !prop(n):
+            panic("property failed on trial {i} with input {n}")
+        i += 1

@@ -1,0 +1,10 @@
+/// Filesystem capability helpers using the `Fs` algebraic effect.
+
+/// Reads an entire UTF-8 text file via `Fs`.
+pub fn read_text(path: String) -> Result[String, String] ! Fs = Fs.read_text(path)
+
+/// Writes UTF-8 text to `path` via `Fs`.
+pub fn write_text(path: String, data: String) -> Result[Unit, String] ! Fs = Fs.write_text(path, data)
+
+/// Returns true if `path` exists via `Fs`.
+pub fn exists(path: String) -> Bool ! Fs = Fs.exists(path)

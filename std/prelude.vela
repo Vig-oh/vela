@@ -1,0 +1,100 @@
+/// Standard prelude types, traits, and core algebraic effects imported into every Vela module.
+
+/// Optional value representing presence (`Some`) or absence (`None`).
+pub type Option[T]:
+    Some(T)
+    None
+
+/// Result value representing success (`Ok`) or typed failure (`Err`).
+pub type Result[T, E]:
+    Ok(T)
+    Err(E)
+
+/// Ordering relation returned by `Ord.cmp`.
+pub type Ordering:
+    Less
+    Equal
+    Greater
+
+/// Human-readable string formatting.
+pub trait Display:
+    fn display(self) -> String
+
+/// Developer-oriented debug formatting.
+pub trait Debug:
+    fn debug(self) -> String
+
+/// Structural equality.
+pub trait Eq:
+    fn eq(self, other: Self) -> Bool
+
+/// Total ordering.
+pub trait Ord: Eq:
+    fn cmp(self, other: Self) -> Ordering
+
+/// Hashing for maps and sets.
+pub trait Hash:
+    fn hash(self) -> Int
+
+/// Console I/O capability effect.
+pub effect IO:
+    fn print(s: String) -> Unit
+    fn println(s: String) -> Unit
+    fn read_line() -> String
+
+/// Filesystem capability effect.
+pub effect Fs:
+    fn read_text(path: String) -> Result[String, String]
+    fn write_text(path: String, data: String) -> Result[Unit, String]
+    fn exists(path: String) -> Bool
+
+/// Clock / time capability effect.
+pub effect Clock:
+    fn now_ms() -> Int
+    fn sleep_ms(ms: Int) -> Unit
+
+/// Randomness capability effect.
+pub effect Rand:
+    fn int(max: Int) -> Int
+
+/// Environment / CLI args capability effect.
+pub effect Env:
+    fn get(key: String) -> Option[String]
+    fn args() -> List[String]
+
+/// Returns true if the option holds a value.
+pub fn is_some[T](opt: Option[T]) -> Bool = match opt:
+    Some(_): true
+    None: false
+
+/// Returns true if the option is `None`.
+pub fn is_none[T](opt: Option[T]) -> Bool = match opt:
+    Some(_): false
+    None: true
+
+/// Unwraps an `Option` or returns the supplied fallback value.
+pub fn unwrap_or[T](opt: Option[T], fallback: T) -> T = match opt:
+    Some(v): v
+    None: fallback
+
+/// Transforms the value inside `Some` if present.
+pub fn opt_map[T, U, e](opt: Option[T], f: fn(T) -> U ! e) -> Option[U] ! e = match opt:
+    Some(v): Some(f(v))
+    None: None
+
+/// Transforms the value inside `Ok` if successful.
+pub fn res_map[T, U, E, e](res: Result[T, E], f: fn(T) -> U ! e) -> Result[U, E] ! e = match res:
+    Ok(v): Ok(f(v))
+    Err(err): Err(err)
+
+/// Returns the smaller of two integers.
+pub fn min_int(a: Int, b: Int) -> Int = if a < b: a else: b
+
+/// Returns the larger of two integers.
+pub fn max_int(a: Int, b: Int) -> Int = if a > b: a else: b
+
+/// Clamps an integer to the inclusive range `[lo, hi]`.
+pub fn clamp(x: Int, lo: Int, hi: Int) -> Int:
+    if x < lo: lo
+    else if x > hi: hi
+    else: x

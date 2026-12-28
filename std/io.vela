@@ -1,0 +1,10 @@
+/// Thin effect-typed wrappers for console, filesystem, time, randomness, env, and property testing.
+
+/// Writes text followed by newline via the `IO` effect.
+pub fn write_line(s: String) -> Unit ! IO = IO.println(s)
+
+/// Writes text without newline via the `IO` effect.
+pub fn write(s: String) -> Unit ! IO = IO.print(s)
+
+/// Reads a single line from standard input via the `IO` effect.
+pub fn read_line() -> String ! IO = IO.read_line()

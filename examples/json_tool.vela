@@ -1,0 +1,34 @@
+/// Parses and queries JSON using Vela's pure-Vela `std/json` module.
+import std/json.{Json, parse, stringify}
+
+fn describe(val: Json) -> String = match val:
+    Json.Null: "null"
+    Json.Bool(b): "bool({b})"
+    Json.Num(n): "number({n})"
+    Json.Str(s): "string(\"{s}\")"
+    Json.Arr(xs): "array(len={xs.len()})"
+    Json.Obj(m): "object(keys={m.keys().len()})"
+
+fn main():
+    let raw = "\{\"lang\": \"Vela\", \"year\": 2026, \"features\": [\"effects\", \"hm\", \"c99\", \"fmt\"], \"stable\": true}"
+    match parse(raw):
+        Ok(doc):
+            println("Parsed: {describe(doc)}")
+            match doc:
+                Json.Obj(m):
+                    let lang = m.get("lang") ?? Json.Null
+                    let feats = m.get("features") ?? Json.Null
+                    println("lang = {describe(lang)}")
+                    println("features = {describe(feats)}")
+                _:
+                    println("not an object")
+            println("compact: {stringify(doc)}")
+        Err(msg):
+            println("parse error: {msg}")
+
+test "parse nested json array":
+    match parse("[1, 2, 3]"):
+        Ok(Json.Arr(xs)):
+            assert_eq(xs.len(), 3)
+        _:
+            assert(false)
