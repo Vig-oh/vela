@@ -94,30 +94,55 @@ func (m *VMap) Clone() *VMap {
 
 func MapKey(v Value) string {
 	switch v.Kind {
+	case KindUnit:
+		return "u:"
 	case KindInt:
 		return fmt.Sprintf("i:%d", v.Int)
 	case KindFloat:
-		return fmt.Sprintf("f:%g", v.Float)
+		f := v.Float
+		if f == 0 {
+			f = 0 // normalize -0.0 to +0.0
+		}
+		return fmt.Sprintf("f:%016x", math.Float64bits(f))
 	case KindBool:
-		return fmt.Sprintf("b:%t", v.Bool)
+		if v.Bool {
+			return "b:1"
+		}
+		return "b:0"
 	case KindChar:
 		return fmt.Sprintf("c:%d", v.Char)
 	case KindString:
-		return "s:" + v.Str
+		return fmt.Sprintf("s%d:%s", len(v.Str), v.Str)
 	case KindCtor:
-		var parts []string
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "k%d:%s#%d(", len(v.Ctor.Tag), v.Ctor.Tag, len(v.Ctor.Fields))
 		for _, f := range v.Ctor.Fields {
-			parts = append(parts, MapKey(f))
+			fk := MapKey(f)
+			fmt.Fprintf(&sb, "%d:%s", len(fk), fk)
 		}
-		return "k:" + v.Ctor.Tag + "(" + strings.Join(parts, ",") + ")"
+		sb.WriteByte(')')
+		return sb.String()
 	case KindTuple:
-		var parts []string
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "t#%d(", len(v.Tuple))
 		for _, el := range v.Tuple {
-			parts = append(parts, MapKey(el))
+			ek := MapKey(el)
+			fmt.Fprintf(&sb, "%d:%s", len(ek), ek)
 		}
-		return "t:(" + strings.Join(parts, ",") + ")"
+		sb.WriteByte(')')
+		return sb.String()
+	case KindList:
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "l#%d[", len(v.List))
+		for _, el := range v.List {
+			ek := MapKey(el)
+			fmt.Fprintf(&sb, "%d:%s", len(ek), ek)
+		}
+		sb.WriteByte(']')
+		return sb.String()
 	default:
-		return v.Display()
+		d := v.Display()
+		return fmt.Sprintf("x%d:%s", len(d), d)
 	}
 }
 
@@ -170,9 +195,81 @@ type TaskHandle struct {
 	err  error
 }
 
-// VChan is a typed concurrent message channel.
+// VChan is a typed concurrent message channel backed by a mutex/condvar ring buffer.
 type VChan struct {
-	ch chan Value
+	mu       sync.Mutex
+	notEmpty *sync.Cond
+	notFull  *sync.Cond
+	buf      []Value
+	head     int
+	tail     int
+	count    int
+	closed   bool
+}
+
+func newVChan(cap int) *VChan {
+	if cap <= 0 {
+		cap = 64
+	}
+	ch := &VChan{buf: make([]Value, cap)}
+	ch.notEmpty = sync.NewCond(&ch.mu)
+	ch.notFull = sync.NewCond(&ch.mu)
+	return ch
+}
+
+func (ch *VChan) Send(val Value) error {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	for ch.count == len(ch.buf) && !ch.closed {
+		ch.notFull.Wait()
+	}
+	if ch.closed {
+		return fmt.Errorf("send on closed channel")
+	}
+	ch.buf[ch.tail] = val
+	ch.tail = (ch.tail + 1) % len(ch.buf)
+	ch.count++
+	ch.notEmpty.Signal()
+	return nil
+}
+
+func (ch *VChan) Recv() Value {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	for ch.count == 0 && !ch.closed {
+		ch.notEmpty.Wait()
+	}
+	if ch.count == 0 {
+		return CtorVal("Option.None")
+	}
+	out := ch.buf[ch.head]
+	ch.buf[ch.head] = Value{}
+	ch.head = (ch.head + 1) % len(ch.buf)
+	ch.count--
+	ch.notFull.Signal()
+	return CtorVal("Option.Some", out)
+}
+
+func (ch *VChan) TryRecv() Value {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if ch.count == 0 {
+		return CtorVal("Option.None")
+	}
+	out := ch.buf[ch.head]
+	ch.buf[ch.head] = Value{}
+	ch.head = (ch.head + 1) % len(ch.buf)
+	ch.count--
+	ch.notFull.Signal()
+	return CtorVal("Option.Some", out)
+}
+
+func (ch *VChan) Close() {
+	ch.mu.Lock()
+	ch.closed = true
+	ch.notEmpty.Broadcast()
+	ch.notFull.Broadcast()
+	ch.mu.Unlock()
 }
 
 // Constructors
@@ -206,7 +303,7 @@ func Equal(a, b Value) bool {
 	case KindInt:
 		return a.Int == b.Int
 	case KindFloat:
-		return math.Float64bits(a.Float) == math.Float64bits(b.Float) || a.Float == b.Float
+		return a.Float == b.Float
 	case KindBool:
 		return a.Bool == b.Bool
 	case KindChar:

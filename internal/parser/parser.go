@@ -188,7 +188,6 @@ func (p *Parser) parseImport() *ast.ImportDecl {
 		break
 	}
 	path := strings.Join(pathParts, "/")
-	path = strings.Replace(path, "./", "./", 1)
 	if strings.HasPrefix(path, ".//") {
 		path = "./" + path[3:]
 	}
@@ -618,7 +617,7 @@ func (p *Parser) parseTraitDecl(doc string, attrs []*ast.Attr, pub bool) *ast.Tr
 func (p *Parser) traitMethodHasBody() bool {
 	// Look ahead past fn header on this logical line to see if '=' or ':' appears.
 	depth := 0
-	for i := 0; i < 64; i++ {
+	for i := 0; p.pos+i < len(p.tokens); i++ {
 		k := p.peek(i).Kind
 		switch k {
 		case token.LParen, token.LBracket, token.LBrace:
@@ -811,7 +810,7 @@ func (p *Parser) parseStmt() ast.Stmt {
 
 func isAssignOp(k token.Kind) bool {
 	switch k {
-	case token.Eq, token.PlusEq, token.MinusEq, token.StarEq, token.SlashEq:
+	case token.Eq, token.PlusEq, token.MinusEq, token.StarEq, token.SlashEq, token.PercentEq:
 		return true
 	}
 	return false
@@ -1135,7 +1134,7 @@ func (p *Parser) parseLambdaBody() ast.Expr {
 
 func (p *Parser) looksLikeLambda() bool {
 	depth := 0
-	for i := 0; i < 64; i++ {
+	for i := 0; p.pos+i < len(p.tokens); i++ {
 		k := p.peek(i).Kind
 		if k == token.EOF {
 			return false
@@ -1332,26 +1331,44 @@ func (p *Parser) parseAtomPattern() ast.Pattern {
 	switch tk.Kind {
 	case token.Int:
 		p.advance()
-		v, _ := strconv.ParseInt(tk.Literal, 0, 64)
+		v, err := strconv.ParseInt(tk.Literal, 0, 64)
+		if err != nil {
+			p.diags.Errorf(tk.Span, "E0107", "invalid integer literal %q: %v", tk.Raw, err)
+		}
 		return &ast.LitPat{Value: &ast.IntLit{Value: v, Raw: tk.Raw, Span: tk.Span}, Span: tk.Span}
 	case token.Minus:
 		if p.peek(1).Kind == token.Int {
 			p.advance()
 			nt := p.advance()
-			v, _ := strconv.ParseInt(nt.Literal, 0, 64)
 			sp := span.Merge(tk.Span, nt.Span)
-			return &ast.LitPat{Value: &ast.IntLit{Value: -v, Raw: "-" + nt.Raw, Span: sp}, Span: sp}
+			var v int64
+			if nt.Literal == "9223372036854775808" {
+				v = -9223372036854775808
+			} else {
+				parsed, err := strconv.ParseInt(nt.Literal, 0, 64)
+				if err != nil {
+					p.diags.Errorf(sp, "E0107", "invalid integer pattern %q: %v", "-"+nt.Raw, err)
+				}
+				v = -parsed
+			}
+			return &ast.LitPat{Value: &ast.IntLit{Value: v, Raw: "-" + nt.Raw, Span: sp}, Span: sp}
 		}
 		if p.peek(1).Kind == token.Float {
 			p.advance()
 			nt := p.advance()
-			v, _ := strconv.ParseFloat(nt.Literal, 64)
+			v, err := strconv.ParseFloat(nt.Literal, 64)
 			sp := span.Merge(tk.Span, nt.Span)
+			if err != nil {
+				p.diags.Errorf(sp, "E0107", "invalid float pattern %q: %v", "-"+nt.Raw, err)
+			}
 			return &ast.LitPat{Value: &ast.FloatLit{Value: -v, Raw: "-" + nt.Raw, Span: sp}, Span: sp}
 		}
 	case token.Float:
 		p.advance()
-		v, _ := strconv.ParseFloat(tk.Literal, 64)
+		v, err := strconv.ParseFloat(tk.Literal, 64)
+		if err != nil {
+			p.diags.Errorf(tk.Span, "E0107", "invalid float literal %q: %v", tk.Raw, err)
+		}
 		return &ast.LitPat{Value: &ast.FloatLit{Value: v, Raw: tk.Raw, Span: tk.Span}, Span: tk.Span}
 	case token.True:
 		p.advance()

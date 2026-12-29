@@ -159,7 +159,7 @@ func (l *Lexer) run() {
 			continue
 		}
 
-		if isIdentStart(ch) {
+		if isIdentStartRune(l.src[l.pos:]) {
 			l.scanIdent()
 			continue
 		}
@@ -183,6 +183,8 @@ func (l *Lexer) run() {
 		d := l.delims[i]
 		if d.kind == delimInterp {
 			l.diags.Errorf(span.Span{File: l.file, Start: len(l.src), End: len(l.src)}, "E0001", "unclosed '{' in string interpolation")
+		} else if d.kind == delimParen {
+			l.diags.Errorf(span.Span{File: l.file, Start: len(l.src), End: len(l.src)}, "E0001", "unclosed '%c'", d.ch)
 		}
 	}
 
@@ -428,6 +430,32 @@ func (l *Lexer) readEscape() rune {
 		return '}'
 	case '0':
 		return 0
+	case 'x':
+		if l.pos+2 <= len(l.src) {
+			if v, err := strconv.ParseUint(l.src[l.pos:l.pos+2], 16, 8); err == nil {
+				l.pos += 2
+				return rune(v)
+			}
+		}
+		l.diags.Errorf(span.Span{File: l.file, Start: escStart, End: l.pos}, "E0005", "invalid \\x escape sequence")
+		return 0
+	case 'u':
+		if l.pos < len(l.src) && l.src[l.pos] == '{' {
+			l.pos++
+			hs := l.pos
+			for l.pos < len(l.src) && l.src[l.pos] != '}' && l.src[l.pos] != '\n' {
+				l.pos++
+			}
+			hex := l.src[hs:l.pos]
+			if l.pos < len(l.src) && l.src[l.pos] == '}' {
+				l.pos++
+				if v, err := strconv.ParseUint(hex, 16, 32); err == nil && utf8.ValidRune(rune(v)) {
+					return rune(v)
+				}
+			}
+		}
+		l.diags.Errorf(span.Span{File: l.file, Start: escStart, End: l.pos}, "E0005", "invalid \\u{...} escape sequence")
+		return 0
 	default:
 		l.diags.Errorf(span.Span{File: l.file, Start: escStart, End: l.pos}, "E0005", "unknown escape sequence '\\%c'", ch)
 		return rune(ch)
@@ -512,8 +540,12 @@ func (l *Lexer) scanNumber() {
 		if l.pos < len(l.src) && (l.src[l.pos] == '+' || l.src[l.pos] == '-') {
 			l.pos++
 		}
+		expStart := l.pos
 		for l.pos < len(l.src) && (isDigit(l.src[l.pos]) || l.src[l.pos] == '_') {
 			l.pos++
+		}
+		if l.pos == expStart {
+			l.diags.Errorf(span.Span{File: l.file, Start: start, End: l.pos}, "E0007", "invalid float exponent %q", l.src[start:l.pos])
 		}
 	}
 
@@ -528,8 +560,12 @@ func (l *Lexer) scanNumber() {
 
 func (l *Lexer) scanIdent() {
 	start := l.pos
-	for l.pos < len(l.src) && isIdentPart(l.src[l.pos]) {
-		l.pos++
+	for l.pos < len(l.src) {
+		r, size := utf8.DecodeRuneInString(l.src[l.pos:])
+		if !isIdentPartRune(r) {
+			break
+		}
+		l.pos += size
 	}
 	raw := l.src[start:l.pos]
 	kind := token.LookupIdent(raw)
@@ -693,7 +729,12 @@ func (l *Lexer) scanPunct() {
 			l.emit(token.Slash, "/", "/", start, l.pos)
 		}
 	case '%':
-		l.emit(token.Percent, "%", "%", start, l.pos)
+		if next == '=' {
+			l.pos++
+			l.emit(token.PercentEq, "%=", "%=", start, l.pos)
+		} else {
+			l.emit(token.Percent, "%", "%", start, l.pos)
+		}
 	default:
 		r, size := utf8.DecodeRuneInString(l.src[start:])
 		l.pos = start + size
@@ -740,10 +781,11 @@ func isHexDigit(b byte) bool {
 	return isDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
-func isIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || unicode.IsLetter(rune(b))
+func isIdentStartRune(s string) bool {
+	r, _ := utf8.DecodeRuneInString(s)
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || unicode.IsLetter(r)
 }
 
-func isIdentPart(b byte) bool {
-	return isIdentStart(b) || isDigit(b)
+func isIdentPartRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }

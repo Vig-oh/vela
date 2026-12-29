@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"vela/internal/ast"
 	"vela/internal/bytecode"
 	"vela/internal/diag"
 	"vela/internal/resolve"
@@ -17,14 +18,21 @@ import (
 	"vela/internal/vm"
 )
 
+type savedLet struct {
+	name    string
+	typeStr string
+}
+
 // Run starts an interactive Vela REPL loop reading from in and writing to out.
 func Run(in io.Reader, out io.Writer) error {
 	scanner := bufio.NewScanner(in)
 	var decls []string
 	var bindings []string
+	var savedLets []savedLet
+	preloaded := map[string]vm.Value{}
 	color := diag.UseColor()
 
-	fmt.Fprintln(out, "Vela 1.0 REPL — type :help for commands, :quit to exit")
+	fmt.Fprintln(out, "Vela 1.2.0 REPL — type :help for commands, :quit to exit")
 	for {
 		fmt.Fprint(out, "vela> ")
 		if !scanner.Scan() {
@@ -51,6 +59,8 @@ func Run(in io.Reader, out io.Writer) error {
 		if line == ":reset" {
 			decls = nil
 			bindings = nil
+			savedLets = nil
+			preloaded = map[string]vm.Value{}
 			fmt.Fprintln(out, "session cleared")
 			continue
 		}
@@ -61,7 +71,18 @@ func Run(in io.Reader, out io.Writer) error {
 				fmt.Fprintf(out, "error: %v\n", err)
 				continue
 			}
-			decls = append(decls, string(data))
+			candDecls := append(append([]string(nil), decls...), string(data))
+			candSrc := buildREPLSource(candDecls, savedLets, bindings, "", true, false)
+			var bag diag.Bag
+			prog := resolve.LoadSource("<repl>", candSrc, &bag)
+			if !bag.HasErrors() && prog != nil {
+				_ = typecheck.Check(prog, &bag)
+			}
+			if bag.HasErrors() {
+				fmt.Fprint(out, bag.RenderAll(color))
+				continue
+			}
+			decls = candDecls
 			fmt.Fprintf(out, "loaded %s\n", path)
 			continue
 		}
@@ -102,7 +123,7 @@ func Run(in io.Reader, out io.Writer) error {
 		isDecl := mode == "eval" && startsDecl(input)
 		isLet := mode == "eval" && strings.HasPrefix(input, "let ")
 
-		src := buildREPLSource(decls, bindings, input, isDecl, isLet)
+		src := buildREPLSource(decls, savedLets, bindings, input, isDecl, isLet)
 		var bag diag.Bag
 		prog := resolve.LoadSource("<repl>", src, &bag)
 		if bag.HasErrors() {
@@ -138,11 +159,46 @@ func Run(in io.Reader, out io.Writer) error {
 			continue
 		}
 		if isLet {
+			if ls := lastEvalLetStmt(prog.Entry.AST); ls != nil && !ls.Mut {
+				if vp, ok := ls.Pat.(*ast.VarPat); ok && vp.Name != "_" {
+					tyStr := types.Pretty(types.Prune(checked.ExprTypes[ls.Value]))
+					if tyStr != "" && !strings.Contains(tyStr, "?") && !strings.Contains(tyStr, "fn(") {
+						evalSrc := buildREPLSource(decls, savedLets, bindings, input+"\n"+vp.Name, false, false)
+						var eBag diag.Bag
+						eProg := resolve.LoadSource("<repl>", evalSrc, &eBag)
+						if !eBag.HasErrors() && eProg != nil {
+							eChecked := typecheck.Check(eProg, &eBag)
+							if !eBag.HasErrors() {
+								eBC := bytecode.Compile(eProg, eChecked, false)
+								engine := vm.New(eBC, vm.Options{Stdout: out, Preloaded: preloaded})
+								val, err := engine.RunMain()
+								if err != nil {
+									fmt.Fprintf(out, "runtime error: %v\n", err)
+									continue
+								}
+								preloaded[vp.Name] = val
+								replaced := false
+								for i := range savedLets {
+									if savedLets[i].name == vp.Name {
+										savedLets[i].typeStr = tyStr
+										replaced = true
+										break
+									}
+								}
+								if !replaced {
+									savedLets = append(savedLets, savedLet{name: vp.Name, typeStr: tyStr})
+								}
+								continue
+							}
+						}
+					}
+				}
+			}
 			bindings = append(bindings, input)
 			continue
 		}
 
-		engine := vm.New(bc, vm.Options{Stdout: out})
+		engine := vm.New(bc, vm.Options{Stdout: out, Preloaded: preloaded})
 		res, err := engine.RunMain()
 		if err != nil {
 			fmt.Fprintf(out, "runtime error: %v\n", err)
@@ -154,8 +210,26 @@ func Run(in io.Reader, out io.Writer) error {
 	}
 }
 
+func lastEvalLetStmt(file *ast.File) *ast.LetStmt {
+	if file == nil {
+		return nil
+	}
+	for _, d := range file.Decls {
+		if fn, ok := d.(*ast.FnDecl); ok && fn.Name == "__vela_repl_eval" {
+			if blk, ok := fn.Body.(*ast.BlockExpr); ok {
+				for i := len(blk.Stmts) - 1; i >= 0; i-- {
+					if ls, ok := blk.Stmts[i].(*ast.LetStmt); ok {
+						return ls
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func startsDecl(s string) bool {
-	for _, kw := range []string{"fn ", "pub fn ", "type ", "pub type ", "effect ", "pub effect ", "trait ", "impl ", "import "} {
+	for _, kw := range []string{"fn ", "pub fn ", "type ", "pub type ", "effect ", "pub effect ", "trait ", "pub trait ", "impl ", "import ", "pub let ", "@"} {
 		if strings.HasPrefix(s, kw) {
 			return true
 		}
@@ -163,13 +237,21 @@ func startsDecl(s string) bool {
 	return false
 }
 
-func buildREPLSource(decls, bindings []string, input string, isDecl, isLet bool) string {
+func buildREPLSource(decls []string, savedLets []savedLet, bindings []string, input string, isDecl, isLet bool) string {
 	var sb strings.Builder
 	for _, d := range decls {
 		sb.WriteString(d + "\n\n")
 	}
+	for _, sl := range savedLets {
+		fmt.Fprintf(&sb, "let %s: %s = todo(\"repl\")\n", sl.name, sl.typeStr)
+	}
+	if len(savedLets) > 0 {
+		sb.WriteByte('\n')
+	}
 	if isDecl {
-		sb.WriteString(input + "\n")
+		if input != "" {
+			sb.WriteString(input + "\n")
+		}
 		return sb.String()
 	}
 	sb.WriteString("fn __vela_repl_eval():\n")

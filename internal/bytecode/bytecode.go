@@ -67,6 +67,7 @@ const (
 	OpCallMethod  // operandA: method name const idx, operandB: arg count
 	OpClosure     // operand: fn index (followed by upvalue descriptors)
 	OpReturn
+	OpReturnFn // return from enclosing non-handle-body function (unwinding handlers)
 
 	// Pattern matching helpers
 	OpMatchTag   // operand: tag const idx (peeks top; pushes bool)
@@ -130,6 +131,7 @@ var opNames = map[Op]string{
 	OpCallMethod:  "CALL_METHOD",
 	OpClosure:     "CLOSURE",
 	OpReturn:      "RETURN",
+	OpReturnFn:    "RETURN_FN",
 	OpMatchTag:    "MATCH_TAG",
 	OpMatchEq:     "MATCH_EQ",
 	OpMatchLen:    "MATCH_LEN",
@@ -194,12 +196,13 @@ type CtorMeta struct {
 
 // Function is a compiled bytecode function or closure template.
 type Function struct {
-	Name      string
-	Arity     int
-	NumLocals int
-	Code      []Instr
-	Upvalues  []UpvalueDesc
-	FileName  string
+	Name         string
+	Arity        int
+	NumLocals    int
+	Code         []Instr
+	Upvalues     []UpvalueDesc
+	FileName     string
+	IsHandleBody bool
 }
 
 // TestEntry describes a compiled inline test block.
@@ -211,29 +214,36 @@ type TestEntry struct {
 
 // Program is the complete compiled bytecode unit ready for the VM.
 type Program struct {
-	Consts   []Const
-	ConstIdx map[string]int
-	Fns      []*Function
-	FnByName map[string]int
-	Ctors    map[string]CtorMeta // "Type.Variant", "Variant", "Record"
-	Effects  map[string]bool
-	Globals  []string
-	InitFns  []int // global let initializers
-	Tests    []TestEntry
-	MainFn   int // -1 if no main
-	Release  bool
+	Consts       []Const
+	ConstIdx     map[string]int
+	Fns          []*Function
+	FnByName     map[string]int
+	Ctors        map[string]CtorMeta // "Type.Variant", "Variant", "Record"
+	Effects      map[string]bool
+	Globals      []string
+	InitFns      []int // global let initializers
+	Tests        []TestEntry
+	MainFn       int // -1 if no main
+	ListMapFn    int // -1 if unset
+	ListFilterFn int // -1 if unset
+	ListFoldFn   int // -1 if unset
+	Release      bool
 }
 
 // Compiler compiles a resolved & type-checked Vela program into bytecode.
 type Compiler struct {
-	prog       *Program
-	checked    *typecheck.CheckResult
-	curFn      *Function
-	scopes     []*fnScope
-	constMap   map[Const]int
-	curFile    *span.File
-	release    bool
-	modAliases map[string]string
+	prog         *Program
+	checked      *typecheck.CheckResult
+	curFn        *Function
+	scopes       []*fnScope
+	constMap     map[Const]int
+	curFile      *span.File
+	release      bool
+	modAliases   map[string]string
+	handleDepth  int
+	curContracts []ast.Contract
+	curFnName    string
+	orSlotMap    map[string]int
 }
 
 type local struct {
@@ -266,12 +276,15 @@ type fnScope struct {
 // Compile lowers a resolved and type-checked Program to bytecode.
 func Compile(prog *resolve.Program, checked *typecheck.CheckResult, release bool) *Program {
 	bc := &Program{
-		ConstIdx: map[string]int{},
-		FnByName: map[string]int{},
-		Ctors:    map[string]CtorMeta{},
-		Effects:  map[string]bool{},
-		MainFn:   -1,
-		Release:  release,
+		ConstIdx:     map[string]int{},
+		FnByName:     map[string]int{},
+		Ctors:        map[string]CtorMeta{},
+		Effects:      map[string]bool{},
+		MainFn:       -1,
+		ListMapFn:    -1,
+		ListFilterFn: -1,
+		ListFoldFn:   -1,
+		Release:      release,
 	}
 	c := &Compiler{
 		prog:     bc,
@@ -391,24 +404,13 @@ func Compile(prog *resolve.Program, checked *typecheck.CheckResult, release bool
 				}
 			}
 		}
+		c.curContracts = item.decl.Contracts
+		c.curFnName = item.name
 		c.compileExpr(item.decl.Body)
 		// Postcondition contracts (`ensures`)
-		if !c.release {
-			for _, con := range item.decl.Contracts {
-				if con.IsEnsures {
-					c.emit(OpDup, 0, 0, con.Span)
-					if lam, isLam := con.Expr.(*ast.LambdaExpr); isLam && len(lam.Params) == 1 {
-						c.compileExpr(con.Expr)
-						c.emit(OpCall, 1, 0, con.Span)
-					} else {
-						c.emit(OpPop, 0, 0, con.Span)
-						c.compileExpr(con.Expr)
-					}
-					msg := c.addStr(fmt.Sprintf("ensures contract failed in '%s'", item.name))
-					c.emit(OpAssert, msg, 0, con.Span)
-				}
-			}
-		}
+		c.emitEnsuresChecks(item.decl.Span)
+		c.curContracts = nil
+		c.curFnName = ""
 		c.emit(OpReturn, 0, 0, item.decl.Span)
 		c.popFn()
 	}
@@ -434,7 +436,148 @@ func Compile(prog *resolve.Program, checked *typecheck.CheckResult, release bool
 		}
 	}
 
+	c.buildListHelpers()
 	return bc
+}
+
+func (c *Compiler) emitEnsuresChecks(sp span.Span) {
+	if c.release || len(c.curContracts) == 0 {
+		return
+	}
+	contracts := c.curContracts
+	fnName := c.curFnName
+	// Temporarily clear so evaluating a contract lambda/expr doesn't recurse.
+	c.curContracts = nil
+	for _, con := range contracts {
+		if con.IsEnsures {
+			c.emit(OpDup, 0, 0, con.Span)
+			if lam, isLam := con.Expr.(*ast.LambdaExpr); isLam && len(lam.Params) == 1 {
+				c.compileExpr(con.Expr)
+				c.emit(OpCall, 1, 0, con.Span)
+			} else {
+				c.emit(OpPop, 0, 0, con.Span)
+				c.compileExpr(con.Expr)
+			}
+			msg := c.addStr(fmt.Sprintf("ensures contract failed in '%s'", fnName))
+			c.emit(OpAssert, msg, 0, con.Span)
+		}
+	}
+	c.curContracts = contracts
+}
+
+func (c *Compiler) buildListHelpers() {
+	cZero := c.addConst(Const{Kind: ConstInt, Int: 0})
+	cOne := c.addConst(Const{Kind: ConstInt, Int: 1})
+	cLen := c.addStr("len")
+	cPush := c.addStr("push")
+	sp := span.Span{}
+
+	// $vela_list_map(xs=0, fn=1) -> out=2, i=3, n=4
+	mapIdx := c.allocFn("$vela_list_map", 2, "<builtin>")
+	c.pushFn(c.prog.Fns[mapIdx])
+	c.curFn.NumLocals = 5
+	c.emit(OpBuildList, 0, 0, sp)
+	c.emit(OpSetLocal, 2, 0, sp)
+	c.emit(OpConst, cZero, 0, sp)
+	c.emit(OpSetLocal, 3, 0, sp)
+	c.emit(OpGetLocal, 0, 0, sp)
+	c.emit(OpCallMethod, cLen, 0, sp)
+	c.emit(OpSetLocal, 4, 0, sp)
+	mapLoop := len(c.curFn.Code)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpGetLocal, 4, 0, sp)
+	c.emit(OpLt, 0, 0, sp)
+	mapExit := c.emit(OpJumpIfFalse, 0, 0, sp)
+	c.emit(OpGetLocal, 2, 0, sp)
+	c.emit(OpGetLocal, 0, 0, sp)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpGetIndex, 0, 0, sp)
+	c.emit(OpGetLocal, 1, 0, sp)
+	c.emit(OpCall, 1, 0, sp)
+	c.emit(OpCallMethod, cPush, 1, sp)
+	c.emit(OpSetLocal, 2, 0, sp)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpConst, cOne, 0, sp)
+	c.emit(OpAdd, 0, 0, sp)
+	c.emit(OpSetLocal, 3, 0, sp)
+	c.emit(OpJump, mapLoop, 0, sp)
+	c.patchJump(mapExit)
+	c.emit(OpGetLocal, 2, 0, sp)
+	c.emit(OpReturn, 0, 0, sp)
+	c.popFn()
+	c.prog.ListMapFn = mapIdx
+
+	// $vela_list_filter(xs=0, fn=1) -> out=2, i=3, n=4, elem=5
+	fltIdx := c.allocFn("$vela_list_filter", 2, "<builtin>")
+	c.pushFn(c.prog.Fns[fltIdx])
+	c.curFn.NumLocals = 6
+	c.emit(OpBuildList, 0, 0, sp)
+	c.emit(OpSetLocal, 2, 0, sp)
+	c.emit(OpConst, cZero, 0, sp)
+	c.emit(OpSetLocal, 3, 0, sp)
+	c.emit(OpGetLocal, 0, 0, sp)
+	c.emit(OpCallMethod, cLen, 0, sp)
+	c.emit(OpSetLocal, 4, 0, sp)
+	fltLoop := len(c.curFn.Code)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpGetLocal, 4, 0, sp)
+	c.emit(OpLt, 0, 0, sp)
+	fltExit := c.emit(OpJumpIfFalse, 0, 0, sp)
+	c.emit(OpGetLocal, 0, 0, sp)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpGetIndex, 0, 0, sp)
+	c.emit(OpSetLocal, 5, 0, sp)
+	c.emit(OpGetLocal, 5, 0, sp)
+	c.emit(OpGetLocal, 1, 0, sp)
+	c.emit(OpCall, 1, 0, sp)
+	fltSkip := c.emit(OpJumpIfFalse, 0, 0, sp)
+	c.emit(OpGetLocal, 2, 0, sp)
+	c.emit(OpGetLocal, 5, 0, sp)
+	c.emit(OpCallMethod, cPush, 1, sp)
+	c.emit(OpSetLocal, 2, 0, sp)
+	c.patchJump(fltSkip)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpConst, cOne, 0, sp)
+	c.emit(OpAdd, 0, 0, sp)
+	c.emit(OpSetLocal, 3, 0, sp)
+	c.emit(OpJump, fltLoop, 0, sp)
+	c.patchJump(fltExit)
+	c.emit(OpGetLocal, 2, 0, sp)
+	c.emit(OpReturn, 0, 0, sp)
+	c.popFn()
+	c.prog.ListFilterFn = fltIdx
+
+	// $vela_list_fold(xs=0, acc=1, fn=2) -> i=3, n=4
+	fldIdx := c.allocFn("$vela_list_fold", 3, "<builtin>")
+	c.pushFn(c.prog.Fns[fldIdx])
+	c.curFn.NumLocals = 5
+	c.emit(OpConst, cZero, 0, sp)
+	c.emit(OpSetLocal, 3, 0, sp)
+	c.emit(OpGetLocal, 0, 0, sp)
+	c.emit(OpCallMethod, cLen, 0, sp)
+	c.emit(OpSetLocal, 4, 0, sp)
+	fldLoop := len(c.curFn.Code)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpGetLocal, 4, 0, sp)
+	c.emit(OpLt, 0, 0, sp)
+	fldExit := c.emit(OpJumpIfFalse, 0, 0, sp)
+	c.emit(OpGetLocal, 1, 0, sp)
+	c.emit(OpGetLocal, 0, 0, sp)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpGetIndex, 0, 0, sp)
+	c.emit(OpGetLocal, 2, 0, sp)
+	c.emit(OpCall, 2, 0, sp)
+	c.emit(OpSetLocal, 1, 0, sp)
+	c.emit(OpGetLocal, 3, 0, sp)
+	c.emit(OpConst, cOne, 0, sp)
+	c.emit(OpAdd, 0, 0, sp)
+	c.emit(OpSetLocal, 3, 0, sp)
+	c.emit(OpJump, fldLoop, 0, sp)
+	c.patchJump(fldExit)
+	c.emit(OpGetLocal, 1, 0, sp)
+	c.emit(OpReturn, 0, 0, sp)
+	c.popFn()
+	c.prog.ListFoldFn = fldIdx
 }
 
 func (c *Compiler) allocFn(name string, arity int, fileName string) int {
@@ -606,6 +749,8 @@ func (c *Compiler) compileBlock(b *ast.BlockExpr) {
 					c.emit(OpMul, 0, 0, stmt.Span)
 				case "/=":
 					c.emit(OpDiv, 0, 0, stmt.Span)
+				case "%=":
+					c.emit(OpMod, 0, 0, stmt.Span)
 				}
 			}
 			c.emitStoreVar(stmt.Target, stmt.Span)
@@ -634,9 +779,70 @@ func (c *Compiler) compileBlock(b *ast.BlockExpr) {
 func (c *Compiler) compileFor(stmt *ast.ForStmt) {
 	c.enterBlockScope()
 	defer c.exitBlockScope()
+	// Fast path: compile `for i in a..b:` and `for i in a..=b:` without allocating a List.
+	if bin, ok := stmt.Iter.(*ast.BinaryExpr); ok && (bin.Op == ".." || bin.Op == "..=") {
+		c.compileExpr(bin.Left)
+		idxSlot := c.addLocal("$ridx")
+		c.emit(OpSetLocal, idxSlot, 0, stmt.Span)
+		c.compileExpr(bin.Right)
+		endSlot := c.addLocal("$rend")
+		c.emit(OpSetLocal, endSlot, 0, stmt.Span)
+
+		loopStart := len(c.curFn.Code)
+		c.curScope().loops = append(c.curScope().loops, loopCtx{contTarget: -1})
+
+		c.emit(OpGetLocal, idxSlot, 0, stmt.Span)
+		c.emit(OpGetLocal, endSlot, 0, stmt.Span)
+		if bin.Op == "..=" {
+			c.emit(OpLe, 0, 0, stmt.Span)
+		} else {
+			c.emit(OpLt, 0, 0, stmt.Span)
+		}
+		exitJump := c.emit(OpJumpIfFalse, 0, 0, stmt.Span)
+
+		c.emit(OpGetLocal, idxSlot, 0, stmt.Span)
+		c.compileBindPattern(stmt.Pat, stmt.Span)
+		c.compileBlock(stmt.Body)
+		c.emit(OpPop, 0, 0, stmt.Span)
+
+		contPos := len(c.curFn.Code)
+		incExitJump := -1
+		if bin.Op == "..=" {
+			c.emit(OpGetLocal, idxSlot, 0, stmt.Span)
+			c.emit(OpGetLocal, endSlot, 0, stmt.Span)
+			c.emit(OpEq, 0, 0, stmt.Span)
+			incExitJump = c.emit(OpJumpIfTrue, 0, 0, stmt.Span)
+		}
+		c.emit(OpGetLocal, idxSlot, 0, stmt.Span)
+		c.emit(OpConst, c.addConst(Const{Kind: ConstInt, Int: 1}), 0, stmt.Span)
+		c.emit(OpAdd, 0, 0, stmt.Span)
+		c.emit(OpSetLocal, idxSlot, 0, stmt.Span)
+		c.emit(OpJump, loopStart, 0, stmt.Span)
+
+		c.patchJump(exitJump)
+		if incExitJump >= 0 {
+			c.patchJump(incExitJump)
+		}
+		ctx := c.curScope().loops[len(c.curScope().loops)-1]
+		c.curScope().loops = c.curScope().loops[:len(c.curScope().loops)-1]
+		for _, bj := range ctx.breakJumps {
+			c.curFn.Code[bj].A = len(c.curFn.Code)
+		}
+		for i := loopStart; i < len(c.curFn.Code); i++ {
+			if c.curFn.Code[i].Op == OpJump && c.curFn.Code[i].A == -999 {
+				c.curFn.Code[i].A = contPos
+			}
+		}
+		return
+	}
+
 	c.compileExpr(stmt.Iter)
 	iterSlot := c.addLocal("$iter")
 	c.emit(OpSetLocal, iterSlot, 0, stmt.Span)
+	c.emit(OpGetLocal, iterSlot, 0, stmt.Span)
+	c.emit(OpCallMethod, c.addStr("len"), 0, stmt.Span)
+	lenSlot := c.addLocal("$len")
+	c.emit(OpSetLocal, lenSlot, 0, stmt.Span)
 	idxSlot := c.addLocal("$idx")
 	c.emit(OpConst, c.addConst(Const{Kind: ConstInt, Int: 0}), 0, stmt.Span)
 	c.emit(OpSetLocal, idxSlot, 0, stmt.Span)
@@ -644,10 +850,9 @@ func (c *Compiler) compileFor(stmt *ast.ForStmt) {
 	loopStart := len(c.curFn.Code)
 	c.curScope().loops = append(c.curScope().loops, loopCtx{contTarget: -1})
 
-	// idx < iter.len()
+	// idx < len
 	c.emit(OpGetLocal, idxSlot, 0, stmt.Span)
-	c.emit(OpGetLocal, iterSlot, 0, stmt.Span)
-	c.emit(OpCallMethod, c.addStr("len"), 0, stmt.Span)
+	c.emit(OpGetLocal, lenSlot, 0, stmt.Span)
 	c.emit(OpLt, 0, 0, stmt.Span)
 	exitJump := c.emit(OpJumpIfFalse, 0, 0, stmt.Span)
 
@@ -674,7 +879,6 @@ func (c *Compiler) compileFor(stmt *ast.ForStmt) {
 	for _, bj := range ctx.breakJumps {
 		c.curFn.Code[bj].A = len(c.curFn.Code)
 	}
-	_ = contPos
 	// Note: patch continue jumps to contPos
 	for i := loopStart; i < len(c.curFn.Code); i++ {
 		if c.curFn.Code[i].Op == OpJump && c.curFn.Code[i].A == -999 {
@@ -804,7 +1008,12 @@ func (c *Compiler) compileExpr(e ast.Expr) {
 		jSome := c.emit(OpJumpIfTrue, 0, 0, x.Span)
 		// Propagate early return
 		c.emit(OpGetLocal, tmp, 0, x.Span)
-		c.emit(OpReturn, 0, 0, x.Span)
+		c.emitEnsuresChecks(x.Span)
+		if c.handleDepth > 0 {
+			c.emit(OpReturnFn, 0, 0, x.Span)
+		} else {
+			c.emit(OpReturn, 0, 0, x.Span)
+		}
 		c.patchJump(jOk)
 		c.patchJump(jSome)
 		c.emit(OpGetLocal, tmp, 0, x.Span)
@@ -815,7 +1024,12 @@ func (c *Compiler) compileExpr(e ast.Expr) {
 		} else {
 			c.emit(OpNil, 0, 0, x.Span)
 		}
-		c.emit(OpReturn, 0, 0, x.Span)
+		c.emitEnsuresChecks(x.Span)
+		if c.handleDepth > 0 {
+			c.emit(OpReturnFn, 0, 0, x.Span)
+		} else {
+			c.emit(OpReturn, 0, 0, x.Span)
+		}
 	case *ast.BreakExpr:
 		if len(c.curScope().loops) > 0 {
 			j := c.emit(OpJump, 0, 0, x.Span)
@@ -1043,6 +1257,13 @@ func (c *Compiler) compileCtorCall(meta CtorMeta, x *ast.CallExpr) {
 }
 
 func (c *Compiler) compileLambda(x *ast.LambdaExpr) {
+	savedHandle := c.handleDepth
+	savedContracts := c.curContracts
+	savedFnName := c.curFnName
+	c.handleDepth = 0
+	c.curContracts = nil
+	c.curFnName = ""
+
 	idx := c.allocFn("$lambda", len(x.Params), c.curFile.Name)
 	fn := c.prog.Fns[idx]
 	c.pushFn(fn)
@@ -1053,13 +1274,20 @@ func (c *Compiler) compileLambda(x *ast.LambdaExpr) {
 	c.emit(OpReturn, 0, 0, x.Span)
 	c.popFn()
 	c.emit(OpClosure, idx, 0, x.Span)
+
+	c.handleDepth = savedHandle
+	c.curContracts = savedContracts
+	c.curFnName = savedFnName
 }
 
 func (c *Compiler) compileHandle(x *ast.HandleExpr) {
-	// Compile body thunk `() => x.Expr`
+	// Compile body thunk `() => x.Expr` marked IsHandleBody so OpReturnFn unwinds past it to enclosing fn.
 	thunkIdx := c.allocFn("$handle_body", 0, c.curFile.Name)
+	c.prog.Fns[thunkIdx].IsHandleBody = true
 	c.pushFn(c.prog.Fns[thunkIdx])
+	c.handleDepth++
 	c.compileExpr(x.Expr)
+	c.handleDepth--
 	c.emit(OpReturn, 0, 0, x.Span)
 	c.popFn()
 	c.emit(OpClosure, thunkIdx, 0, x.Span)
@@ -1220,21 +1448,90 @@ func (c *Compiler) compileTestPattern(p ast.Pattern, failJumps *[]int) {
 	}
 }
 
+func hasPatternVars(p ast.Pattern) bool {
+	if p == nil {
+		return false
+	}
+	switch x := p.(type) {
+	case *ast.VarPat, *ast.AsPat:
+		return true
+	case *ast.OrPat:
+		return hasPatternVars(x.Left) || hasPatternVars(x.Right)
+	case *ast.TuplePat:
+		for _, el := range x.Elems {
+			if hasPatternVars(el) {
+				return true
+			}
+		}
+	case *ast.ListPat:
+		for _, el := range x.Elems {
+			if hasPatternVars(el) {
+				return true
+			}
+		}
+		return x.HasRest && x.Rest != "_"
+	case *ast.CtorPat:
+		for _, f := range x.Fields {
+			if hasPatternVars(f.Pat) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Compiler) addVarLocal(name string) int {
+	if c.orSlotMap != nil {
+		if slot, ok := c.orSlotMap[name]; ok {
+			return slot
+		}
+	}
+	slot := c.addLocal(name)
+	if c.orSlotMap != nil {
+		c.orSlotMap[name] = slot
+	}
+	return slot
+}
+
 // compileBindPattern consumes the value on top of stack and binds all variables in p.
 func (c *Compiler) compileBindPattern(p ast.Pattern, sp span.Span) {
 	switch x := p.(type) {
 	case *ast.WildPat, *ast.LitPat:
 		c.emit(OpPop, 0, 0, sp)
 	case *ast.VarPat:
-		slot := c.addLocal(x.Name)
+		slot := c.addVarLocal(x.Name)
 		c.emit(OpSetLocal, slot, 0, x.Span)
 	case *ast.AsPat:
 		c.emit(OpDup, 0, 0, x.Span)
-		slot := c.addLocal(x.Name)
+		slot := c.addVarLocal(x.Name)
 		c.emit(OpSetLocal, slot, 0, x.Span)
 		c.compileBindPattern(x.Pat, sp)
 	case *ast.OrPat:
+		if !hasPatternVars(x.Left) && !hasPatternVars(x.Right) {
+			c.emit(OpPop, 0, 0, sp)
+			return
+		}
+		tmp := c.addLocal("$bor")
+		c.emit(OpSetLocal, tmp, 0, sp)
+		var lFail []int
+		c.emit(OpGetLocal, tmp, 0, sp)
+		c.compileTestPattern(x.Left, &lFail)
+		saved := c.orSlotMap
+		slots := map[string]int{}
+		for k, v := range saved {
+			slots[k] = v
+		}
+		c.orSlotMap = slots
+		c.emit(OpGetLocal, tmp, 0, sp)
 		c.compileBindPattern(x.Left, sp)
+		okJump := c.emit(OpJump, 0, 0, sp)
+		for _, fj := range lFail {
+			c.patchJump(fj)
+		}
+		c.emit(OpGetLocal, tmp, 0, sp)
+		c.compileBindPattern(x.Right, sp)
+		c.patchJump(okJump)
+		c.orSlotMap = saved
 	case *ast.TuplePat:
 		tmp := c.addLocal("$btup")
 		c.emit(OpSetLocal, tmp, 0, sp)
@@ -1254,7 +1551,7 @@ func (c *Compiler) compileBindPattern(p ast.Pattern, sp span.Span) {
 		if x.HasRest && x.Rest != "_" {
 			c.emit(OpGetLocal, tmp, 0, sp)
 			c.emit(OpListTail, len(x.Elems), 0, sp)
-			slot := c.addLocal(x.Rest)
+			slot := c.addVarLocal(x.Rest)
 			c.emit(OpSetLocal, slot, 0, sp)
 		}
 	case *ast.CtorPat:

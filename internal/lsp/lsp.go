@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"vela/internal/ast"
 	"vela/internal/diag"
@@ -34,6 +36,7 @@ type docState struct {
 	uri     string
 	path    string
 	text    string
+	lines   []string
 	file    *span.File
 	ast     *ast.File
 	checked *typecheck.CheckResult
@@ -117,7 +120,7 @@ func (s *Server) handle(msg rpcMessage) bool {
 					"documentSymbolProvider":     true,
 					"documentFormattingProvider": true,
 				},
-				"serverInfo": map[string]any{"name": "vela-lsp", "version": "1.0.0"},
+				"serverInfo": map[string]any{"name": "vela-lsp", "version": "1.2.0"},
 			},
 		})
 	case "initialized":
@@ -206,6 +209,88 @@ func pathToURI(path string) string {
 	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
+func lineAt(src string, line1Based int) string {
+	if line1Based < 1 {
+		return ""
+	}
+	cur := 1
+	start := 0
+	for i := 0; i < len(src); i++ {
+		if cur == line1Based {
+			start = i
+			for j := i; j < len(src); j++ {
+				if src[j] == '\n' {
+					return strings.TrimSuffix(src[start:j], "\r")
+				}
+			}
+			return strings.TrimSuffix(src[start:], "\r")
+		}
+		if src[i] == '\n' {
+			cur++
+		}
+	}
+	return ""
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		rl := utf16.RuneLen(r)
+		if rl < 0 {
+			rl = 1
+		}
+		n += rl
+	}
+	return n
+}
+
+func utf8ColToUTF16(line string, col1Based int) int {
+	target := col1Based - 1
+	if target <= 0 {
+		return 0
+	}
+	if target > len(line) {
+		target = len(line)
+	}
+	u16 := 0
+	for i := 0; i < target; {
+		r, size := utf8.DecodeRuneInString(line[i:])
+		if size <= 0 {
+			break
+		}
+		rl := utf16.RuneLen(r)
+		if rl < 0 {
+			rl = 1
+		}
+		u16 += rl
+		i += size
+	}
+	return u16
+}
+
+func utf16ColToUTF8Byte(line string, utf16Col0Based int) int {
+	if utf16Col0Based <= 0 {
+		return 0
+	}
+	u16 := 0
+	for i := 0; i < len(line); {
+		if u16 >= utf16Col0Based {
+			return i
+		}
+		r, size := utf8.DecodeRuneInString(line[i:])
+		if size <= 0 {
+			break
+		}
+		rl := utf16.RuneLen(r)
+		if rl < 0 {
+			rl = 1
+		}
+		u16 += rl
+		i += size
+	}
+	return len(line)
+}
+
 func (s *Server) analyze(uri, text string) {
 	path := uriToPath(uri)
 	var bag diag.Bag
@@ -222,6 +307,7 @@ func (s *Server) analyze(uri, text string) {
 		uri:     uri,
 		path:    path,
 		text:    text,
+		lines:   strings.Split(text, "\n"),
 		file:    file,
 		ast:     astFile,
 		checked: checked,
@@ -249,15 +335,17 @@ func (s *Server) analyze(uri, text string) {
 		if d.Hint != "" {
 			message += "\ntry this: " + d.Hint
 		}
-		endLine := end.Line - 1
-		endCol := end.Col - 1
-		if endLine == start.Line-1 && endCol <= start.Col-1 {
-			endCol = start.Col
+		startLine := max(0, start.Line-1)
+		endLine := max(0, end.Line-1)
+		startChar := utf8ColToUTF16(lineAt(text, start.Line), start.Col)
+		endChar := utf8ColToUTF16(lineAt(text, end.Line), end.Col)
+		if endLine == startLine && endChar <= startChar {
+			endChar = startChar + 1
 		}
 		lspDiags = append(lspDiags, map[string]any{
 			"range": map[string]any{
-				"start": map[string]int{"line": max(0, start.Line-1), "character": max(0, start.Col-1)},
-				"end":   map[string]int{"line": max(0, endLine), "character": max(0, endCol)},
+				"start": map[string]int{"line": startLine, "character": startChar},
+				"end":   map[string]int{"line": endLine, "character": endChar},
 			},
 			"severity": sev,
 			"code":     d.Code,
@@ -275,10 +363,14 @@ func (s *Server) analyze(uri, text string) {
 	})
 }
 
-func (s *Server) findSymbol(uri string, line, col int, forHover bool) (typecheck.SymbolInfo, bool) {
+func (s *Server) findSymbol(uri string, line, utf16Col int, forHover bool) (typecheck.SymbolInfo, bool) {
 	ds, ok := s.docs[uri]
 	if !ok || ds.checked == nil {
 		return typecheck.SymbolInfo{}, false
+	}
+	col := utf16Col
+	if line >= 0 && line < len(ds.lines) {
+		col = utf16ColToUTF8Byte(strings.TrimSuffix(ds.lines[line], "\r"), utf16Col)
 	}
 	bestSize := 1 << 30
 	var best typecheck.SymbolInfo
@@ -358,14 +450,15 @@ func (s *Server) handleDefinition(msg rpcMessage) {
 	}
 	st := info.DefSpan.StartPos()
 	en := info.DefSpan.EndPos()
+	src := info.DefSpan.File.Content
 	s.writeMsg(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      msg.ID,
 		"result": map[string]any{
 			"uri": pathToURI(info.DefSpan.File.Name),
 			"range": map[string]any{
-				"start": map[string]int{"line": max(0, st.Line-1), "character": max(0, st.Col-1)},
-				"end":   map[string]int{"line": max(0, en.Line-1), "character": max(0, en.Col-1)},
+				"start": map[string]int{"line": max(0, st.Line-1), "character": utf8ColToUTF16(lineAt(src, st.Line), st.Col)},
+				"end":   map[string]int{"line": max(0, en.Line-1), "character": utf8ColToUTF16(lineAt(src, en.Line), en.Col)},
 			},
 		},
 	})
@@ -412,8 +505,8 @@ func (s *Server) handleSymbols(msg rpcMessage) {
 		st := sp.StartPos()
 		en := sp.EndPos()
 		r := map[string]any{
-			"start": map[string]int{"line": max(0, st.Line-1), "character": max(0, st.Col-1)},
-			"end":   map[string]int{"line": max(0, en.Line-1), "character": max(0, en.Col-1)},
+			"start": map[string]int{"line": max(0, st.Line-1), "character": utf8ColToUTF16(lineAt(ds.text, st.Line), st.Col)},
+			"end":   map[string]int{"line": max(0, en.Line-1), "character": utf8ColToUTF16(lineAt(ds.text, en.Line), en.Col)},
 		}
 		syms = append(syms, map[string]any{
 			"name":           name,
@@ -446,10 +539,11 @@ func (s *Server) handleFormatting(msg rpcMessage) {
 	}
 	lines := strings.Count(ds.text, "\n")
 	lastNL := strings.LastIndex(ds.text, "\n")
-	endChar := len(ds.text)
+	lastLine := ds.text
 	if lastNL >= 0 {
-		endChar = len(ds.text) - lastNL - 1
+		lastLine = ds.text[lastNL+1:]
 	}
+	endChar := utf16Len(lastLine)
 	s.writeMsg(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      msg.ID,

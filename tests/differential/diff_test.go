@@ -124,3 +124,167 @@ func TestMultiShotRejectedCleanlyOnNative(t *testing.T) {
 		t.Fatalf("expected E0501 multi-shot diagnostic on C99 target, got err=%v\n%s", err, cBag.RenderAll(false))
 	}
 }
+
+func runBothInline(t *testing.T, name, src string) {
+	t.Helper()
+	tmp := filepath.Join(t.TempDir(), name+".vela")
+	if err := os.WriteFile(tmp, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runBoth(t, name, tmp, false)
+}
+
+func TestDifferentialAuditRegressions(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "unboxed_float",
+			src: `fn add_f(a: Float, b: Float) -> Float:
+    let c = a + b
+    let d = if c > 2.0: c * 2.0 else: c
+    d
+
+fn main():
+    println(add_f(1.5, 2.25))
+`,
+		},
+		{
+			name: "deep_handler_delegate",
+			src: `effect Ask:
+    fn get() -> Int
+
+fn use_ask() -> Int ! Ask:
+    Ask.get() + 1
+
+fn main():
+    let out = handle (handle use_ask():
+        Ask.get() => resume(Ask.get() * 10)
+    ):
+        Ask.get() => resume(4)
+    println(out)
+`,
+		},
+		{
+			name: "impl_method",
+			src: `type Bag:
+    n: Int
+
+impl Bag:
+    fn len(self) -> Int = self.n + 100
+
+fn main():
+    let b = Bag(n: 5)
+    println(b.len())
+`,
+		},
+		{
+			name: "return_in_handle",
+			src: `effect Ask:
+    fn get() -> Int
+
+fn f() -> Int:
+    let x = handle (return 99):
+        Ask.get() => resume(1)
+    x + 1
+
+fn main():
+    println(f())
+`,
+		},
+		{
+			name: "closed_channel_recv",
+			src: `fn main():
+    let ch = chan_new()
+    ch.send(7)
+    ch.close()
+    ch.close()
+    println(ch.recv())
+    println(ch.recv())
+`,
+		},
+		{
+			name: "mapkey_tuple_collision",
+			src: `fn main():
+    let mut m: Map[(String, String), Int] = {}
+    m = m.insert(("a,b", "c"), 1)
+    m = m.insert(("a", "b,c"), 2)
+    println(m.get(("a,b", "c")))
+    println(m.get(("a", "b,c")))
+`,
+		},
+		{
+			name: "nan_eq",
+			src: `fn main():
+    let nan = 0.0 / 0.0
+    println(nan == nan)
+`,
+		},
+		{
+			name: "json_bad_num",
+			src: `fn main():
+    println(parse_int("42abc").is_err())
+    println(parse_float("1.2.3").is_err())
+    println(parse_int(" 42 ").unwrap())
+`,
+		},
+		{
+			name: "utf8_chars",
+			src: `fn main():
+    let s = "čćđšž"
+    println(s.chars().len())
+    println(char_code("č"))
+    println(from_char_code(269))
+`,
+		},
+		{
+			name: "result_ok_format",
+			src: `fn main():
+    let ok: Result[Int, String] = Ok(42)
+    println(ok)
+    let opt: Option[Int] = Some(7)
+    println(opt)
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runBothInline(t, tc.name, tc.src)
+		})
+	}
+}
+
+func TestInt64MinDivFailsCleanlyBothBackends(t *testing.T) {
+	src := `fn div(a: Int, b: Int) -> Int = a / b
+
+fn main():
+    let m = -9223372036854775807 - 1
+    println(div(m, -1))
+`
+	tmp := filepath.Join(t.TempDir(), "int64_min_div.vela")
+	if err := os.WriteFile(tmp, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var bag diag.Bag
+	prog := resolve.LoadFile(tmp, &bag)
+	checked := typecheck.Check(prog, &bag)
+	if bag.HasErrors() {
+		t.Fatalf("unexpected front-end errors:\n%s", bag.RenderAll(false))
+	}
+	bc := bytecode.Compile(prog, checked, false)
+	engine := vm.New(bc, vm.Options{})
+	if _, err := engine.RunMain(); err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("expected VM integer overflow error, got %v", err)
+	}
+
+	binPath := filepath.Join(t.TempDir(), "int64_min_div_bin")
+	var cBag diag.Bag
+	if err := cgen.Build(prog, checked, cgen.BuildOptions{OutPath: binPath}, &cBag); err != nil {
+		t.Fatalf("C99 build failed: %v\n%s", err, cBag.RenderAll(false))
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "overflow") {
+		t.Fatalf("expected native integer overflow panic, got err=%v out=%s", err, string(out))
+	}
+}

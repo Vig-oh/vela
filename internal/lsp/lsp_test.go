@@ -143,3 +143,52 @@ func TestLSPFullSession(t *testing.T) {
 		t.Errorf("formatting did not normalize 'a+b' to 'a + b'")
 	}
 }
+
+func TestLSPUTF16ColumnsAndVersion(t *testing.T) {
+	uri := "file:///tmp/vela_lsp_utf16.vela"
+	// On line 2: `    let x = f("čćđ", ` is 21 UTF-16 code units (24 UTF-8 bytes),
+	// so `"oops"` starts at UTF-16 column 21.
+	src := "fn f(a: String, b: Int) -> Int = b\nfn main():\n    let x = f(\"čćđ\", \"oops\")\n"
+
+	var in bytes.Buffer
+	in.Write(encodeMsg(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}}))
+	in.Write(encodeMsg(map[string]any{"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": map[string]any{
+		"textDocument": map[string]any{"uri": uri, "text": src},
+	}}))
+	// Hover on `f` at line 2, char 12; also check `initialize` version == "1.2.0".
+	in.Write(encodeMsg(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover", "params": map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+		"position":     map[string]any{"line": 2, "character": 12},
+	}}))
+	in.Write(encodeMsg(map[string]any{"jsonrpc": "2.0", "method": "exit", "params": nil}))
+
+	var out bytes.Buffer
+	if err := Run(&in, &out); err != nil {
+		t.Fatalf("LSP Run error: %v", err)
+	}
+	msgs := readAllMsgs(t, out.Bytes())
+	gotVer := false
+	gotDiagCol := -1
+	for _, m := range msgs {
+		if id, ok := m["id"].(float64); ok && int(id) == 1 {
+			res := m["result"].(map[string]any)
+			si := res["serverInfo"].(map[string]any)
+			if si["version"] == "1.2.0" {
+				gotVer = true
+			}
+		}
+		if m["method"] == "textDocument/publishDiagnostics" {
+			ds := m["params"].(map[string]any)["diagnostics"].([]any)
+			if len(ds) > 0 {
+				rng := ds[0].(map[string]any)["range"].(map[string]any)
+				gotDiagCol = int(rng["start"].(map[string]any)["character"].(float64))
+			}
+		}
+	}
+	if !gotVer {
+		t.Errorf("expected serverInfo.version == 1.2.0")
+	}
+	if gotDiagCol != 21 {
+		t.Errorf("expected UTF-16 diagnostic start col 21 for \"oops\", got %d", gotDiagCol)
+	}
+}

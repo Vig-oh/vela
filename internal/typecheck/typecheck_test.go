@@ -159,3 +159,70 @@ func TestAllStdlibTypechecks(t *testing.T) {
 		}
 	}
 }
+
+func TestPartialEffectHandlerRejected(t *testing.T) {
+	src := `effect Store[K, V]:
+    fn get(k: K) -> Option[V]
+    fn put(k: K, v: V) -> Unit
+
+pub fn partial() -> Option[Int]:
+    handle (do_store()):
+        Store.get(k) => resume(Some(1))
+
+fn do_store() -> Option[Int] ! Store[String, Int]:
+    Store.put("a", 1)
+    Store.get("a")
+`
+	bag := checkSource(src)
+	if !bag.HasErrors() {
+		t.Fatal("expected E0310 error because Store.put is unhandled")
+	}
+	if !strings.Contains(bag.RenderAll(false), "E0310") {
+		t.Fatalf("expected E0310, got:\n%s", bag.RenderAll(false))
+	}
+}
+
+func TestGenericRecordFieldSubstitution(t *testing.T) {
+	src := `type Box[T]:
+    val: T
+
+pub fn demo() -> (Int, String):
+    let bi = Box(val: 1)
+    let bs = Box(val: "hi")
+    (bi.val + 2, bs.val + "!")
+`
+	bag := checkSource(src)
+	if bag.HasErrors() {
+		t.Fatalf("unexpected type errors:\n%s", bag.RenderAll(false))
+	}
+}
+
+func TestCompoundAssignNonNumericRejected(t *testing.T) {
+	src := `pub fn bad() -> Bool:
+    let mut b = true
+    b += false
+    b
+`
+	bag := checkSource(src)
+	if !bag.HasErrors() || !strings.Contains(bag.RenderAll(false), "E0301") {
+		t.Fatalf("expected E0301 for Bool += Bool, got:\n%s", bag.RenderAll(false))
+	}
+}
+
+func TestParameterizedEffectArgsDistinct(t *testing.T) {
+	src := `effect State[T]:
+    fn get() -> T
+
+pub fn wrong() -> Int:
+    handle (use_str()):
+        State.get() => resume(1)
+
+fn use_str() -> Int ! State[String]:
+    let s: String = State.get()
+    s.len()
+`
+	bag := checkSource(src)
+	if !bag.HasErrors() {
+		t.Fatal("expected error when handling State[String] with State[Int]")
+	}
+}

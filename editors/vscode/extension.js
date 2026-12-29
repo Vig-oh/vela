@@ -299,6 +299,11 @@ function activate(context) {
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       if (doc.languageId === 'vela') {
+        const key = doc.uri.toString();
+        if (changeTimers.has(key)) {
+          clearTimeout(changeTimers.get(key));
+          changeTimers.delete(key);
+        }
         diagnostics.delete(doc.uri);
         if (client) client.didClose(doc);
       }

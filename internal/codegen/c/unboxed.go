@@ -2,6 +2,7 @@ package cgen
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"vela/internal/ast"
@@ -73,11 +74,12 @@ func astPrimKind(t ast.TypeExpr) primKind {
 }
 
 type unboxedSig struct {
-	cName    string // e.g. "vfu_main_fib"
-	velaName string
-	params   []primKind
-	ret      primKind
-	decl     *ast.FnDecl
+	cName     string // e.g. "vfu_main_fib"
+	velaName  string
+	params    []primKind
+	ret       primKind
+	decl      *ast.FnDecl
+	exprTypes map[ast.Expr]primKind
 }
 
 // analyzeUnboxed performs a fixed-point pass to discover pure monomorphic
@@ -129,88 +131,94 @@ func analyzeUnboxed(items []struct {
 			for i, p := range sig.decl.Params {
 				env[p.Name] = sig.params[i]
 			}
-			got, ok := checkUnboxedExpr(sig.decl.Body, env, sigs)
+			et := map[ast.Expr]primKind{}
+			got, ok := checkUnboxedExpr(sig.decl.Body, env, sigs, sig.ret, et)
 			if !ok || got != sig.ret {
 				delete(sigs, name)
 				changed = true
+			} else {
+				sig.exprTypes = et
 			}
 		}
 	}
 	return sigs
 }
 
-func checkUnboxedExpr(e ast.Expr, env map[string]primKind, sigs map[string]*unboxedSig) (primKind, bool) {
+func checkUnboxedExpr(e ast.Expr, env map[string]primKind, sigs map[string]*unboxedSig, fnRet primKind, et map[ast.Expr]primKind) (primKind, bool) {
 	if e == nil {
 		return primNone, false
 	}
+	var pk primKind
+	var ok bool
 	switch x := e.(type) {
 	case *ast.IntLit:
-		return primInt, true
+		pk, ok = primInt, true
 	case *ast.FloatLit:
-		return primFloat, true
+		pk, ok = primFloat, true
 	case *ast.BoolLit:
-		return primBool, true
+		pk, ok = primBool, true
 	case *ast.IdentExpr:
-		pk, ok := env[x.Name]
-		return pk, ok
+		pk, ok = env[x.Name]
 	case *ast.UnaryExpr:
-		pk, ok := checkUnboxedExpr(x.Expr, env, sigs)
-		if !ok {
+		inner, iok := checkUnboxedExpr(x.Expr, env, sigs, fnRet, et)
+		if !iok {
 			return primNone, false
 		}
-		if x.Op == "!" && pk == primBool {
-			return primBool, true
+		if x.Op == "!" && inner == primBool {
+			pk, ok = primBool, true
+		} else if x.Op == "-" && (inner == primInt || inner == primFloat) {
+			pk, ok = inner, true
+		} else {
+			return primNone, false
 		}
-		if x.Op == "-" && (pk == primInt || pk == primFloat) {
-			return pk, true
-		}
-		return primNone, false
 	case *ast.BinaryExpr:
-		lt, ok1 := checkUnboxedExpr(x.Left, env, sigs)
-		rt, ok2 := checkUnboxedExpr(x.Right, env, sigs)
+		lt, ok1 := checkUnboxedExpr(x.Left, env, sigs, fnRet, et)
+		rt, ok2 := checkUnboxedExpr(x.Right, env, sigs, fnRet, et)
 		if !ok1 || !ok2 || lt != rt {
 			return primNone, false
 		}
 		switch x.Op {
 		case "+", "-", "*", "/":
 			if lt == primInt || lt == primFloat {
-				return lt, true
+				pk, ok = lt, true
 			}
 		case "%":
 			if lt == primInt {
-				return primInt, true
+				pk, ok = primInt, true
 			}
 		case "==", "!=", "<", "<=", ">", ">=":
-			return primBool, true
+			pk, ok = primBool, true
 		case "&&", "||":
 			if lt == primBool {
-				return primBool, true
+				pk, ok = primBool, true
 			}
 		}
-		return primNone, false
 	case *ast.IfExpr:
-		ct, ok := checkUnboxedExpr(x.Cond, env, sigs)
-		if !ok || ct != primBool {
+		ct, cok := checkUnboxedExpr(x.Cond, env, sigs, fnRet, et)
+		if !cok || ct != primBool {
 			return primNone, false
 		}
-		tt, ok1 := checkUnboxedExpr(x.Then, env, sigs)
 		if x.Else == nil {
-			// Statement-form if without else inside block is checked in checkUnboxedBlock.
-			return primNone, ok1
-		}
-		et, ok2 := checkUnboxedExpr(x.Else, env, sigs)
-		if !ok1 || !ok2 || tt != et {
 			return primNone, false
 		}
-		return tt, true
+		tt, ok1 := checkUnboxedExpr(x.Then, env, sigs, fnRet, et)
+		etk, ok2 := checkUnboxedExpr(x.Else, env, sigs, fnRet, et)
+		if !ok1 || !ok2 || tt == primNone || tt != etk {
+			return primNone, false
+		}
+		pk, ok = tt, true
 	case *ast.ReturnExpr:
 		if x.Value == nil {
 			return primNone, false
 		}
-		return checkUnboxedExpr(x.Value, env, sigs)
+		rt, rok := checkUnboxedExpr(x.Value, env, sigs, fnRet, et)
+		if !rok || rt != fnRet {
+			return primNone, false
+		}
+		pk, ok = rt, true
 	case *ast.CallExpr:
-		id, ok := x.Callee.(*ast.IdentExpr)
-		if !ok {
+		id, iok := x.Callee.(*ast.IdentExpr)
+		if !iok {
 			return primNone, false
 		}
 		sig, exists := sigs[id.Name]
@@ -221,19 +229,24 @@ func checkUnboxedExpr(e ast.Expr, env map[string]primKind, sigs map[string]*unbo
 			if arg.Spread || arg.Name != "" {
 				return primNone, false
 			}
-			ak, ok := checkUnboxedExpr(arg.Value, env, sigs)
-			if !ok || ak != sig.params[i] {
+			ak, aok := checkUnboxedExpr(arg.Value, env, sigs, fnRet, et)
+			if !aok || ak != sig.params[i] {
 				return primNone, false
 			}
 		}
-		return sig.ret, true
+		pk, ok = sig.ret, true
 	case *ast.BlockExpr:
-		return checkUnboxedBlock(x, env, sigs)
+		pk, ok = checkUnboxedBlock(x, env, sigs, fnRet, et)
+	default:
+		return primNone, false
 	}
-	return primNone, false
+	if ok {
+		et[e] = pk
+	}
+	return pk, ok
 }
 
-func checkUnboxedBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map[string]*unboxedSig) (primKind, bool) {
+func checkUnboxedBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map[string]*unboxedSig, fnRet primKind, et map[ast.Expr]primKind) (primKind, bool) {
 	env := make(map[string]primKind, len(outer))
 	for k, v := range outer {
 		env[k] = v
@@ -247,8 +260,8 @@ func checkUnboxedBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map[str
 			if !ok {
 				return primNone, false
 			}
-			vt, ok := checkUnboxedExpr(s.Value, env, sigs)
-			if !ok {
+			vt, ok := checkUnboxedExpr(s.Value, env, sigs, fnRet, et)
+			if !ok || vt == primNone {
 				return primNone, false
 			}
 			if s.Type != nil && astPrimKind(s.Type) != vt {
@@ -261,31 +274,34 @@ func checkUnboxedBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map[str
 			if !exists {
 				return primNone, false
 			}
-			vt, ok := checkUnboxedExpr(s.Value, env, sigs)
+			vt, ok := checkUnboxedExpr(s.Value, env, sigs, fnRet, et)
 			if !ok || vt != cur {
 				return primNone, false
 			}
 			if s.Op != "=" && cur == primBool {
 				return primNone, false
 			}
+			if s.Op == "%=" && cur != primInt {
+				return primNone, false
+			}
 			last = primNone
 		case *ast.WhileStmt:
-			ct, ok := checkUnboxedExpr(s.Cond, env, sigs)
+			ct, ok := checkUnboxedExpr(s.Cond, env, sigs, fnRet, et)
 			if !ok || ct != primBool {
 				return primNone, false
 			}
-			if !checkUnboxedStmtBlock(s.Body, env, sigs) {
+			if !checkUnboxedStmtBlock(s.Body, env, sigs, fnRet, et) {
 				return primNone, false
 			}
 			last = primNone
 		case *ast.ExprStmt:
 			if !isLast {
-				if !checkUnboxedStmtExpr(s.Expr, env, sigs) {
+				if !checkUnboxedStmtExpr(s.Expr, env, sigs, fnRet, et) {
 					return primNone, false
 				}
 				last = primNone
 			} else {
-				pk, ok := checkUnboxedExpr(s.Expr, env, sigs)
+				pk, ok := checkUnboxedExpr(s.Expr, env, sigs, fnRet, et)
 				if !ok {
 					return primNone, false
 				}
@@ -298,7 +314,7 @@ func checkUnboxedBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map[str
 	return last, last != primNone
 }
 
-func checkUnboxedStmtBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map[string]*unboxedSig) bool {
+func checkUnboxedStmtBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map[string]*unboxedSig, fnRet primKind, et map[ast.Expr]primKind) bool {
 	env := make(map[string]primKind, len(outer))
 	for k, v := range outer {
 		env[k] = v
@@ -310,8 +326,11 @@ func checkUnboxedStmtBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map
 			if !ok {
 				return false
 			}
-			vt, ok := checkUnboxedExpr(s.Value, env, sigs)
-			if !ok {
+			vt, ok := checkUnboxedExpr(s.Value, env, sigs, fnRet, et)
+			if !ok || vt == primNone {
+				return false
+			}
+			if s.Type != nil && astPrimKind(s.Type) != vt {
 				return false
 			}
 			env[vp.Name] = vt
@@ -320,17 +339,23 @@ func checkUnboxedStmtBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map
 			if !ok {
 				return false
 			}
-			vt, ok := checkUnboxedExpr(s.Value, env, sigs)
+			vt, ok := checkUnboxedExpr(s.Value, env, sigs, fnRet, et)
 			if !ok || vt != cur {
 				return false
 			}
+			if s.Op != "=" && cur == primBool {
+				return false
+			}
+			if s.Op == "%=" && cur != primInt {
+				return false
+			}
 		case *ast.WhileStmt:
-			ct, ok := checkUnboxedExpr(s.Cond, env, sigs)
-			if !ok || ct != primBool || !checkUnboxedStmtBlock(s.Body, env, sigs) {
+			ct, ok := checkUnboxedExpr(s.Cond, env, sigs, fnRet, et)
+			if !ok || ct != primBool || !checkUnboxedStmtBlock(s.Body, env, sigs, fnRet, et) {
 				return false
 			}
 		case *ast.ExprStmt:
-			if !checkUnboxedStmtExpr(s.Expr, env, sigs) {
+			if !checkUnboxedStmtExpr(s.Expr, env, sigs, fnRet, et) {
 				return false
 			}
 		default:
@@ -340,17 +365,17 @@ func checkUnboxedStmtBlock(b *ast.BlockExpr, outer map[string]primKind, sigs map
 	return true
 }
 
-func checkUnboxedStmtExpr(e ast.Expr, env map[string]primKind, sigs map[string]*unboxedSig) bool {
+func checkUnboxedStmtExpr(e ast.Expr, env map[string]primKind, sigs map[string]*unboxedSig, fnRet primKind, et map[ast.Expr]primKind) bool {
 	switch x := e.(type) {
 	case *ast.IfExpr:
-		ct, ok := checkUnboxedExpr(x.Cond, env, sigs)
+		ct, ok := checkUnboxedExpr(x.Cond, env, sigs, fnRet, et)
 		if !ok || ct != primBool {
 			return false
 		}
-		if !checkUnboxedStmtBlockOrExpr(x.Then, env, sigs) {
+		if !checkUnboxedStmtBlockOrExpr(x.Then, env, sigs, fnRet, et) {
 			return false
 		}
-		if x.Else != nil && !checkUnboxedStmtBlockOrExpr(x.Else, env, sigs) {
+		if x.Else != nil && !checkUnboxedStmtBlockOrExpr(x.Else, env, sigs, fnRet, et) {
 			return false
 		}
 		return true
@@ -358,25 +383,26 @@ func checkUnboxedStmtExpr(e ast.Expr, env map[string]primKind, sigs map[string]*
 		if x.Value == nil {
 			return false
 		}
-		_, ok := checkUnboxedExpr(x.Value, env, sigs)
-		return ok
+		rt, ok := checkUnboxedExpr(x.Value, env, sigs, fnRet, et)
+		return ok && rt == fnRet
 	case *ast.BreakExpr, *ast.ContinueExpr:
 		return true
 	default:
-		_, ok := checkUnboxedExpr(e, env, sigs)
+		_, ok := checkUnboxedExpr(e, env, sigs, fnRet, et)
 		return ok
 	}
 }
 
-func checkUnboxedStmtBlockOrExpr(e ast.Expr, env map[string]primKind, sigs map[string]*unboxedSig) bool {
+func checkUnboxedStmtBlockOrExpr(e ast.Expr, env map[string]primKind, sigs map[string]*unboxedSig, fnRet primKind, et map[ast.Expr]primKind) bool {
 	if blk, ok := e.(*ast.BlockExpr); ok {
-		return checkUnboxedStmtBlock(blk, env, sigs)
+		return checkUnboxedStmtBlock(blk, env, sigs, fnRet, et)
 	}
-	return checkUnboxedStmtExpr(e, env, sigs)
+	return checkUnboxedStmtExpr(e, env, sigs, fnRet, et)
 }
 
 type unboxedEmitter struct {
 	sigs   map[string]*unboxedSig
+	types  map[ast.Expr]primKind
 	nextID int
 }
 
@@ -389,6 +415,7 @@ func (u *unboxedEmitter) emitProto(w *strings.Builder, sig *unboxedSig) {
 }
 
 func (u *unboxedEmitter) emitDef(w *strings.Builder, sig *unboxedSig) {
+	u.types = sig.exprTypes
 	var ps []string
 	env := map[string]string{}
 	for i, p := range sig.decl.Params {
@@ -397,7 +424,7 @@ func (u *unboxedEmitter) emitDef(w *strings.Builder, sig *unboxedSig) {
 		env[p.Name] = cname
 	}
 	var body strings.Builder
-	res := u.emitExpr(&body, sig.decl.Body, env, sig.ret)
+	res := u.emitExpr(&body, sig.decl.Body, env)
 	fmt.Fprintf(w, "static %s %s(%s) {\n%s    return %s;\n}\n\n", sig.ret.cType(), sig.cName, strings.Join(ps, ", "), body.String(), res)
 }
 
@@ -406,12 +433,23 @@ func (u *unboxedEmitter) tmp() string {
 	return fmt.Sprintf("_u%d", u.nextID)
 }
 
-func (u *unboxedEmitter) emitExpr(sb *strings.Builder, e ast.Expr, env map[string]string, retKind primKind) string {
+func formatCFloat(v float64) string {
+	s := strconv.FormatFloat(v, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") && s != "NaN" && s != "+Inf" && s != "-Inf" {
+		s += ".0"
+	}
+	return s
+}
+
+func (u *unboxedEmitter) emitExpr(sb *strings.Builder, e ast.Expr, env map[string]string) string {
 	switch x := e.(type) {
 	case *ast.IntLit:
+		if x.Value == -9223372036854775808 {
+			return "INT64_MIN"
+		}
 		return fmt.Sprintf("%dLL", x.Value)
 	case *ast.FloatLit:
-		return fmt.Sprintf("%g", x.Value)
+		return formatCFloat(x.Value)
 	case *ast.BoolLit:
 		if x.Value {
 			return "true"
@@ -420,35 +458,50 @@ func (u *unboxedEmitter) emitExpr(sb *strings.Builder, e ast.Expr, env map[strin
 	case *ast.IdentExpr:
 		return env[x.Name]
 	case *ast.UnaryExpr:
-		return fmt.Sprintf("(%s(%s))", x.Op, u.emitExpr(sb, x.Expr, env, retKind))
+		inner := u.emitExpr(sb, x.Expr, env)
+		if x.Op == "-" && u.types[x.Expr] == primInt {
+			return fmt.Sprintf("vela_i64_neg(%s)", inner)
+		}
+		return fmt.Sprintf("(%s(%s))", x.Op, inner)
 	case *ast.BinaryExpr:
-		return fmt.Sprintf("((%s) %s (%s))", u.emitExpr(sb, x.Left, env, retKind), x.Op, u.emitExpr(sb, x.Right, env, retKind))
+		lv := u.emitExpr(sb, x.Left, env)
+		rv := u.emitExpr(sb, x.Right, env)
+		if u.types[x.Left] == primInt {
+			if x.Op == "/" {
+				return fmt.Sprintf("vela_i64_div(%s, %s)", lv, rv)
+			}
+			if x.Op == "%" {
+				return fmt.Sprintf("vela_i64_mod(%s, %s)", lv, rv)
+			}
+		}
+		return fmt.Sprintf("((%s) %s (%s))", lv, x.Op, rv)
 	case *ast.CallExpr:
 		id := x.Callee.(*ast.IdentExpr)
 		sig := u.sigs[id.Name]
 		var args []string
 		for _, a := range x.Args {
-			args = append(args, u.emitExpr(sb, a.Value, env, sig.ret))
+			args = append(args, u.emitExpr(sb, a.Value, env))
 		}
 		return fmt.Sprintf("%s(%s)", sig.cName, strings.Join(args, ", "))
 	case *ast.IfExpr:
-		c := u.emitExpr(sb, x.Cond, env, primBool)
+		c := u.emitExpr(sb, x.Cond, env)
 		if x.Else != nil {
 			res := u.tmp()
-			fmt.Fprintf(sb, "    %s %s;\n", retKind.cType(), res)
+			resKind := u.types[x]
+			fmt.Fprintf(sb, "    %s %s;\n", resKind.cType(), res)
 			fmt.Fprintf(sb, "    if (%s) {\n", c)
-			tv := u.emitExpr(sb, x.Then, env, retKind)
+			tv := u.emitExpr(sb, x.Then, env)
 			fmt.Fprintf(sb, "        %s = %s;\n    } else {\n", res, tv)
-			ev := u.emitExpr(sb, x.Else, env, retKind)
+			ev := u.emitExpr(sb, x.Else, env)
 			fmt.Fprintf(sb, "        %s = %s;\n    }\n", res, ev)
 			return res
 		}
 		fmt.Fprintf(sb, "    if (%s) {\n", c)
-		u.emitStmtBlockOrExpr(sb, x.Then, env, retKind)
+		u.emitStmtBlockOrExpr(sb, x.Then, env)
 		sb.WriteString("    }\n")
 		return "0"
 	case *ast.ReturnExpr:
-		v := u.emitExpr(sb, x.Value, env, retKind)
+		v := u.emitExpr(sb, x.Value, env)
 		fmt.Fprintf(sb, "    return %s;\n", v)
 		return "0"
 	case *ast.BreakExpr:
@@ -458,12 +511,27 @@ func (u *unboxedEmitter) emitExpr(sb *strings.Builder, e ast.Expr, env map[strin
 		sb.WriteString("    continue;\n")
 		return "0"
 	case *ast.BlockExpr:
-		return u.emitBlock(sb, x, env, retKind)
+		return u.emitBlock(sb, x, env)
 	}
 	return "0"
 }
 
-func (u *unboxedEmitter) emitBlock(sb *strings.Builder, b *ast.BlockExpr, outer map[string]string, retKind primKind) string {
+func (u *unboxedEmitter) emitAssign(sb *strings.Builder, target string, op string, valExpr ast.Expr, env map[string]string) {
+	val := u.emitExpr(sb, valExpr, env)
+	if u.types[valExpr] == primInt {
+		switch op {
+		case "/=":
+			fmt.Fprintf(sb, "    %s = vela_i64_div(%s, %s);\n", env[target], env[target], val)
+			return
+		case "%=":
+			fmt.Fprintf(sb, "    %s = vela_i64_mod(%s, %s);\n", env[target], env[target], val)
+			return
+		}
+	}
+	fmt.Fprintf(sb, "    %s %s %s;\n", env[target], op, val)
+}
+
+func (u *unboxedEmitter) emitBlock(sb *strings.Builder, b *ast.BlockExpr, outer map[string]string) string {
 	env := make(map[string]string, len(outer))
 	for k, v := range outer {
 		env[k] = v
@@ -475,39 +543,35 @@ func (u *unboxedEmitter) emitBlock(sb *strings.Builder, b *ast.BlockExpr, outer 
 		case *ast.LetStmt:
 			vp := s.Pat.(*ast.VarPat)
 			cname := "u_" + sanitize(vp.Name) + u.tmp()
-			val := u.emitExpr(sb, s.Value, env, retKind)
-			ctype := "int64_t"
+			val := u.emitExpr(sb, s.Value, env)
+			pk := u.types[s.Value]
 			if s.Type != nil {
-				ctype = astPrimKind(s.Type).cType()
-			} else {
-				ctype = inferExprPrim(s.Value, env, u.sigs).cType()
+				if tpk := astPrimKind(s.Type); tpk != primNone {
+					pk = tpk
+				}
 			}
-			if ctype == "" {
-				ctype = "int64_t"
-			}
-			fmt.Fprintf(sb, "    %s %s = %s;\n", ctype, cname, val)
+			fmt.Fprintf(sb, "    %s %s = %s;\n", pk.cType(), cname, val)
 			env[vp.Name] = cname
 		case *ast.AssignStmt:
-			val := u.emitExpr(sb, s.Value, env, retKind)
-			fmt.Fprintf(sb, "    %s %s %s;\n", env[s.Target], s.Op, val)
+			u.emitAssign(sb, s.Target, s.Op, s.Value, env)
 		case *ast.WhileStmt:
 			sb.WriteString("    while (1) {\n")
-			c := u.emitExpr(sb, s.Cond, env, primBool)
+			c := u.emitExpr(sb, s.Cond, env)
 			fmt.Fprintf(sb, "        if (!(%s)) break;\n", c)
-			u.emitStmtBlockOrExpr(sb, s.Body, env, retKind)
+			u.emitStmtBlockOrExpr(sb, s.Body, env)
 			sb.WriteString("    }\n")
 		case *ast.ExprStmt:
 			if !isLast {
-				u.emitStmtBlockOrExpr(sb, s.Expr, env, retKind)
+				u.emitStmtBlockOrExpr(sb, s.Expr, env)
 			} else {
-				last = u.emitExpr(sb, s.Expr, env, retKind)
+				last = u.emitExpr(sb, s.Expr, env)
 			}
 		}
 	}
 	return last
 }
 
-func (u *unboxedEmitter) emitStmtBlockOrExpr(sb *strings.Builder, e ast.Expr, outer map[string]string, retKind primKind) {
+func (u *unboxedEmitter) emitStmtBlockOrExpr(sb *strings.Builder, e ast.Expr, outer map[string]string) {
 	if blk, ok := e.(*ast.BlockExpr); ok {
 		env := make(map[string]string, len(outer))
 		for k, v := range outer {
@@ -518,8 +582,8 @@ func (u *unboxedEmitter) emitStmtBlockOrExpr(sb *strings.Builder, e ast.Expr, ou
 			case *ast.LetStmt:
 				vp := s.Pat.(*ast.VarPat)
 				cname := "u_" + sanitize(vp.Name) + u.tmp()
-				val := u.emitExpr(sb, s.Value, env, retKind)
-				pk := inferExprPrim(s.Value, env, u.sigs)
+				val := u.emitExpr(sb, s.Value, env)
+				pk := u.types[s.Value]
 				if s.Type != nil {
 					if tpk := astPrimKind(s.Type); tpk != primNone {
 						pk = tpk
@@ -528,21 +592,20 @@ func (u *unboxedEmitter) emitStmtBlockOrExpr(sb *strings.Builder, e ast.Expr, ou
 				fmt.Fprintf(sb, "    %s %s = %s;\n", pk.cType(), cname, val)
 				env[vp.Name] = cname
 			case *ast.AssignStmt:
-				val := u.emitExpr(sb, s.Value, env, retKind)
-				fmt.Fprintf(sb, "    %s %s %s;\n", env[s.Target], s.Op, val)
+				u.emitAssign(sb, s.Target, s.Op, s.Value, env)
 			case *ast.WhileStmt:
 				sb.WriteString("    while (1) {\n")
-				c := u.emitExpr(sb, s.Cond, env, primBool)
+				c := u.emitExpr(sb, s.Cond, env)
 				fmt.Fprintf(sb, "        if (!(%s)) break;\n", c)
-				u.emitStmtBlockOrExpr(sb, s.Body, env, retKind)
+				u.emitStmtBlockOrExpr(sb, s.Body, env)
 				sb.WriteString("    }\n")
 			case *ast.ExprStmt:
-				u.emitStmtBlockOrExpr(sb, s.Expr, env, retKind)
+				u.emitStmtBlockOrExpr(sb, s.Expr, env)
 			}
 		}
 		return
 	}
-	v := u.emitExpr(sb, e, outer, retKind)
+	v := u.emitExpr(sb, e, outer)
 	if _, isIf := e.(*ast.IfExpr); !isIf {
 		if _, isRet := e.(*ast.ReturnExpr); !isRet {
 			if _, isBrk := e.(*ast.BreakExpr); !isBrk {
@@ -552,29 +615,4 @@ func (u *unboxedEmitter) emitStmtBlockOrExpr(sb *strings.Builder, e ast.Expr, ou
 			}
 		}
 	}
-}
-
-func inferExprPrim(e ast.Expr, env map[string]string, sigs map[string]*unboxedSig) primKind {
-	switch x := e.(type) {
-	case *ast.IntLit:
-		return primInt
-	case *ast.FloatLit:
-		return primFloat
-	case *ast.BoolLit:
-		return primBool
-	case *ast.BinaryExpr:
-		switch x.Op {
-		case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
-			return primBool
-		default:
-			return inferExprPrim(x.Left, env, sigs)
-		}
-	case *ast.CallExpr:
-		if id, ok := x.Callee.(*ast.IdentExpr); ok {
-			if sig, ok := sigs[id.Name]; ok {
-				return sig.ret
-			}
-		}
-	}
-	return primInt
 }

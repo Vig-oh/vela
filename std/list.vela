@@ -61,8 +61,7 @@ pub fn reverse[A](xs: List[A]) -> List[A]:
 
 /// Returns the first element or `None` if empty.
 pub fn first[A](xs: List[A]) -> Option[A]:
-    if xs.len() == 0: None
-    else: Some(xs[0])
+    if xs.len() == 0: None else: Some(xs[0])
 
 /// Flattens a list of lists one level deep.
 pub fn flatten[A](xss: List[List[A]]) -> List[A]:

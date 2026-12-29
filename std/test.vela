@@ -2,6 +2,8 @@
 
 /// Runs `prop` for `trials` pseudo-random integers drawn from a fixed seed.
 pub fn forall_int(trials: Int, max: Int, prop: fn(Int) -> Bool) -> Unit:
+    if max <= 0:
+        panic("forall_int requires max > 0")
     let mut seed = 424242
     let mut i = 0
     while i < trials:

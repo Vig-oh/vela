@@ -147,12 +147,43 @@ test "scope spawn and chan":
         let b = s.spawn(() => sq(4))
         let c = s.spawn(() =>:
             ch.send(100)
-            ch.recv()
+            ch.recv().unwrap()
         )
         a.join() + b.join() + c.join()
     assert_eq(total, 125)
 `
 	runTestsInSource(t, "concurrency.vela", src)
+}
+
+func TestVMClosedChannelSemantics(t *testing.T) {
+	src := `test "closed channel recv returns None and close is idempotent":
+    let ch = chan_new()
+    ch.send(7)
+    ch.close()
+    ch.close()
+    assert_eq(ch.recv(), Some(7))
+    assert_eq(ch.recv(), None)
+    assert_eq(ch.try_recv(), None)
+`
+	runTestsInSource(t, "closed_chan.vela", src)
+
+	sendSrc := `fn main():
+    let ch = chan_new()
+    ch.close()
+    ch.send(1)
+`
+	var bag diag.Bag
+	prog := resolve.LoadSource("send_closed.vela", sendSrc, &bag)
+	checked := typecheck.Check(prog, &bag)
+	if bag.HasErrors() {
+		t.Fatalf("unexpected errors:\n%s", bag.RenderAll(false))
+	}
+	bc := bytecode.Compile(prog, checked, false)
+	v := New(bc, Options{})
+	_, err := v.RunMain()
+	if err == nil || !strings.Contains(err.Error(), "send on closed channel") {
+		t.Fatalf("expected send on closed channel error, got %v", err)
+	}
 }
 
 func TestVMContractViolation(t *testing.T) {

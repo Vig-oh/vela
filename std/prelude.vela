@@ -95,6 +95,4 @@ pub fn max_int(a: Int, b: Int) -> Int = if a > b: a else: b
 
 /// Clamps an integer to the inclusive range `[lo, hi]`.
 pub fn clamp(x: Int, lo: Int, hi: Int) -> Int:
-    if x < lo: lo
-    else if x > hi: hi
-    else: x
+    if x < lo: lo else: if x > hi: hi else: x

@@ -83,21 +83,25 @@ test "charge updates balance and logs once":
 
 ## Benchmarks
 
-Measured locally on Linux `x86_64` (4 cores, Go 1.26.1, GCC 13.3.0):
+Measured locally on Linux `x86_64` (Go 1.26.1, GCC 13.3.0, `rustc 1.101.0`):
 
-### `fib(28)` + 5,000 list pushes
+### `fib(28)` + 5,000 list pushes (`make bench`)
 | Runtime | Time | Notes |
 | :--- | :--- | :--- |
-| **Vela VM** (`vela run`) | `1.634s` | Stack bytecode VM with lock-free `O(1)` amortized `list.push` |
+| **Vela VM** (`vela run`) | `769ms` | Down from `1.634s` in v1.1 (2.1× faster) |
 | **Python 3.12** | `73ms` | CPython interpreter |
-| **Vela native** (`vela build --release`) | **`5ms`** | **~14.6× faster than Python 3.12**, **313.4× faster than the VM** (unboxed + FBIP reuse) |
+| **Vela native** (`vela build --release`) | **`2ms`** | **257.3× faster than the VM** (unboxed + FBIP reuse + static strings) |
 | **Raw C** (`gcc -O3`) | `2ms` | Theoretical ceiling |
 
-### Pure CPU (`primes < 200,000` and recursive `fib(38)`)
-| Benchmark | Vela v1.0 (`-O3`) | **Vela v1.1 (`-O3`)** | Rust (`-O`) |
-| :--- | :--- | :--- | :--- |
-| Count primes `< 200,000` (`17,984`) | `0.114s` | **`0.038s`** | `0.041s` |
-| Recursive `fib(38)` (`39,088,169`) | `2.570s` | **`0.202s`** | `0.296s` |
+### Head-to-head vs Rust (`-C opt-level=3`, median of 3 runs)
+| Benchmark | Vela v1.2 (`-O3`) | Rust (`-C opt-level=3`) | Notes |
+| :--- | :---: | :---: | :--- |
+| Recursive `fib(38)` (`39,088,169`) | **`134ms`** | `184ms` | Vela **1.37× faster** (unboxed C99 `vfu_*`) |
+| Count primes `< 200,000` (`17,984`) | **`46ms`** | **`46ms`** | Tie |
+| 200,000 string appends (`s = s + "a"`) | `3ms` | **`0ms`** | Linear in both (Perceus FBIP reuse) |
+| 50,000 map inserts + 50,000 lookups | `15ms` | **`4ms`** | Tagged `VelaVal` map vs Rust `HashMap` |
+| 500,000 list pushes | `14ms` | **`3ms`** | 16-byte `VelaVal` + RC vs raw `Vec<i64>` |
+| Binary size (unstripped) | **`72 KB`** | `4.5 MB` | ~62× smaller native binary |
 
 *Pure monomorphic `Int`/`Float`/`Bool` functions are automatically lowered to unboxed C99 fast paths (`vfu_*`) while keeping `VelaVal` as the general polymorphic fallback.*
 

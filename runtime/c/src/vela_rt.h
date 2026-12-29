@@ -92,15 +92,18 @@ struct VelaMap {
 };
 
 struct VelaBox {
-    VelaObj hdr;
-    VelaVal val;
+    VelaObj         hdr;
+    pthread_mutex_t mu;
+    VelaVal         val;
 };
 
 struct VelaCtor {
     VelaObj      hdr;
     const char  *tag;
+    uint64_t     tag_hash;
     const char **field_names;
     size_t       arity;
+    uint8_t      is_distinct;
     VelaVal     *fields;
 };
 
@@ -120,11 +123,12 @@ struct VelaClosure {
 };
 
 struct VelaTask {
-    VelaObj      hdr;
-    pthread_t    tid;
-    VelaClosure *cl;
-    VelaVal      result;
-    bool         joined;
+    VelaObj         hdr;
+    pthread_t       tid;
+    pthread_mutex_t join_mu;
+    VelaClosure    *cl;
+    VelaVal         result;
+    bool            joined;
 };
 
 struct VelaScope {
@@ -156,6 +160,7 @@ typedef struct VelaEvFrame {
     struct VelaEvFrame *prev;
     int                 num_ops;
     const char         *op_names[VELA_MAX_EV_OPS];
+    uint32_t            op_ids[VELA_MAX_EV_OPS];
     VelaClosure        *arms[VELA_MAX_EV_OPS];
     bool                is_abort[VELA_MAX_EV_OPS];
     jmp_buf             abort_jmp;
@@ -170,6 +175,7 @@ static inline VelaVal vela_int(int64_t n) { VelaVal v; v.kind = VELA_INT; v.as.i
 static inline VelaVal vela_float(double f) { VelaVal v; v.kind = VELA_FLOAT; v.as.f = f; return v; }
 static inline VelaVal vela_bool(bool b) { VelaVal v; v.kind = VELA_BOOL; v.as.b = b ? 1 : 0; return v; }
 static inline VelaVal vela_char(int32_t c) { VelaVal v; v.kind = VELA_CHAR; v.as.ch = c; return v; }
+static inline VelaVal vela_str_ref(VelaStr *s) { VelaVal v; v.kind = VELA_STR; v.as.obj = &s->hdr; return v; }
 
 VelaVal vela_str_from(const char *s, size_t len);
 VelaVal vela_str_lit(const char *s);
@@ -177,6 +183,7 @@ VelaVal vela_list_new(size_t cap);
 VelaVal vela_list_from(const VelaVal *items, size_t len);
 VelaVal vela_map_new(size_t cap);
 VelaVal vela_ctor_new(const char *tag, size_t arity, const char **field_names, const VelaVal *fields);
+VelaVal vela_distinct_new(const char *tag, const char **field_names, VelaVal val);
 VelaVal vela_ctor_spread(const char *tag, VelaVal base, size_t n_updates, const char **names, const VelaVal *vals);
 VelaVal vela_tuple_new(size_t len, const VelaVal *items);
 VelaVal vela_closure_new(VelaFnPtr fn, size_t env_len, const VelaVal *env);
@@ -202,13 +209,15 @@ VelaVal vela_neg(VelaVal a);
 VelaVal vela_not(VelaVal a);
 bool    vela_eq(VelaVal a, VelaVal b);
 int     vela_cmp(VelaVal a, VelaVal b);
-VelaVal vela_concat(VelaVal a, VelaVal b); /* FBIP reuse when rc==1 */
+VelaVal vela_concat(VelaVal a, VelaVal b);
+VelaVal vela_concat_own(VelaVal a, VelaVal b); /* takes ownership of a for in-place append when rc==1 */
 VelaVal vela_range(int64_t a, int64_t b, bool inclusive);
 
 VelaVal vela_list_push(VelaVal list, VelaVal elem); /* FBIP in-place reuse when rc==1 */
 VelaVal vela_list_pop(VelaVal list);
 VelaVal vela_list_get_opt(VelaVal list, int64_t idx);
 VelaVal vela_list_concat(VelaVal a, VelaVal b);
+VelaVal vela_list_concat_own(VelaVal a, VelaVal b); /* takes ownership of a for in-place append when rc==1 */
 VelaVal vela_list_slice(VelaVal list, int64_t a, int64_t b);
 VelaVal vela_list_reverse(VelaVal list);
 VelaVal vela_list_join(VelaVal list, VelaVal sep);
@@ -226,6 +235,7 @@ VelaVal vela_map_keys(VelaVal map);
 VelaVal vela_map_values(VelaVal map);
 
 VelaVal vela_str_char_at(VelaVal s, int64_t idx);
+VelaVal vela_str_byte_at(VelaVal s, int64_t idx);
 VelaVal vela_str_slice(VelaVal s, int64_t a, int64_t b);
 VelaVal vela_str_split(VelaVal s, VelaVal sep);
 VelaVal vela_str_trim(VelaVal s);
@@ -257,8 +267,24 @@ VelaVal vela_assert_eq(VelaVal a, VelaVal b);
 VelaVal vela_panic(const char *msg);
 VelaVal vela_call(VelaVal fn, VelaVal *args, int argc);
 
+static inline int64_t vela_i64_div(int64_t a, int64_t b) {
+    if (b == 0) vela_panic("division by zero");
+    if (a == INT64_MIN && b == -1) vela_panic("integer overflow in division");
+    return a / b;
+}
+static inline int64_t vela_i64_mod(int64_t a, int64_t b) {
+    if (b == 0) vela_panic("modulo by zero");
+    if (a == INT64_MIN && b == -1) vela_panic("integer overflow in modulo");
+    return a % b;
+}
+static inline int64_t vela_i64_neg(int64_t a) {
+    if (a == INT64_MIN) vela_panic("integer overflow in negation");
+    return -a;
+}
+
 /* --- Effects --- */
 VelaVal vela_perform(const char *op_name, VelaVal *args, int argc);
+VelaVal vela_perform_id(uint32_t op_id, const char *op_name, VelaVal *args, int argc);
 
 /* --- Concurrency --- */
 VelaVal vela_scope_new(void);

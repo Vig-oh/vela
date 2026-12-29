@@ -2,6 +2,23 @@
 
 All notable changes to Vela are documented in this file.
 
+## [1.2.0] — 2026-12-29
+
+Comprehensive correctness, performance, memory/concurrency hardening, type/effect soundness, and tooling release covering 49 audit findings across the runtime, compiler, VM, stdlib, formatter, LSP, docgen, REPL, and VS Code extension.
+
+### Breaking / Minor Behavior Changes
+- **`Chan[T].recv()` returns `Option[T]`:** Returns `Some(val)` while open/buffered and `None` once closed and empty (`try_recv()` matches). `close()` is idempotent; `send()` on a closed channel fails/panics cleanly on both VM and native C.
+- **`return` / `?` inside `handle`:** Exits the enclosing `fn` (matching `if`/`match`/`for` semantics), unwinding handle-body frames (`OpReturnFn`) and restoring `vela_ev_top` before returning.
+- **`INT64_MIN` arithmetic overflow:** `INT64_MIN / -1`, `INT64_MIN % -1`, and `-INT64_MIN` now fail/panic cleanly on both VM and native C (including unboxed fast paths).
+- **IEEE 754 `NaN != NaN`:** VM float equality matches native C.
+- **Strict parsing & compound assignments:** Native `parse_int`/`parse_float` reject trailing garbage, overflow (`ERANGE`), and embedded NULs; compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) reject non-numeric types with `E0301`.
+
+### Fixed & Improved
+- **Native C99 backend & runtime:** Exact per-expression `primKind` tracking in `unboxed.go`, handler delegation (`vela_ev_top = f->prev`), `VelaCtor.is_distinct` formatting, user `impl` dispatch before built-in switch, chunked `Fs.read_text` + checked `Fs.write_text`, `vela_str_split` leak fix, `VelaMap` dead-entry compaction, `#ifdef VELA_TRACK_ALLOCS` release gating, immortal static string literals (`rc = -1`), FBIP ownership transfer (`vela_concat_own`, `vela_list_concat_own`, `push`/`concat`/`insert`/`remove`/`+`/`+=`), 2× list growth, word-oriented hashing + `tag_hash`, `op_ids` fast dispatch, zero-alloc `String.byte_at` & range `for` loops, `VelaBox.mu` + atomic `shared`, `VelaTask.join_mu` + checked `pthread_create`, `VELA_SCOPE` joining unjoined tasks on free, thread-local xorshift64*/splitmix64 `Rand.int`, UTF-8 rune helpers, NUL-safe `mem_find`/`memcmp`, `volatile` handle result, `E0501`/`E0502` bounds & non-tail `resume` rejection, `ensures` checks on early `return`/`?`, deterministic sorted C output, module-ID namespacing, `OrPat` differing bindings, and declaration-keyed `mutCaptured`.
+- **Bytecode VM & front-end:** Removed dead `&VM{}` allocation and stack-slice call args (**VM `fib(28) + 5k pushes`: `1.634s` → `769ms`**), mutex+condvar `VChan` ring buffer, shared `ioMu`, bytecode `$vela_list_map`/`filter`/`fold` helpers for effect unwinding, length-prefixed `MapKey`, overflow-safe `..=` loops, UTF-8 identifiers, `%=`, unclosed `(`, exponent checks, `\xNN`/`\u{...}` escapes, `E0203` duplicate import aliases, `UnifyRow` rollback & row occurs/level checks, partial handler op checks, generic field substitution, `E0330` spawn capture tracking, nested ctor/list exhaustiveness, and RFC 8259 JSON number/escape handling in `std/json.vela`.
+- **Tooling & DX:** Canonical `abs` path filter in `vela test`, UTF-8 ↔ UTF-16 LSP positions + version `1.2.0`, cached immutable embedded `std/*` modules, VS Code debounce timer cleanup on close, comment- & precedence-preserving formatter (including unattached `///` module headers and contract `=` indent), `TypeAlias`/type-param/trait-method/effect-arg rendering in `docgen`, and REPL `1.2.0` with validated `:load`, expanded `startsDecl`, and single-eval `let` bindings via `vm.Options.Preloaded`.
+- **Performance (`--release` / GCC `-O3`):** `fib(28) + 5k list pushes` dropped from `5ms` → **`2ms`** (**257.3×** over VM); 200k string appends run in **`3ms`**, 50k map inserts + 50k lookups in **`15ms`**, 500k list pushes in **`14ms`**, and `std/json.parse` on 2,000 objects in **`20ms`**.
+
 ## [1.1.0] — 2026-12-28
 
 Tier 1 performance, zero-leak memory safety, and correctness release.

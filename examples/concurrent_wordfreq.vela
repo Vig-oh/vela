@@ -20,12 +20,7 @@ fn merge_counts(a: Map[String, Int], b: Map[String, Int]) -> Map[String, Int]:
     out
 
 fn main():
-    let doc = [
-        "vela makes code read like prose",
-        "effects make pure code testable and safe",
-        "vela compiles fast to bytecode and native c99",
-        "safe concurrency with zero async coloring"
-    ]
+    let doc = ["vela makes code read like prose", "effects make pure code testable and safe", "vela compiles fast to bytecode and native c99", "safe concurrency with zero async coloring"]
     let mid = doc.len() / 2
     let left_lines = doc.slice(0, mid)
     let right_lines = doc.slice(mid, doc.len())

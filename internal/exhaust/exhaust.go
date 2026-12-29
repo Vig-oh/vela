@@ -13,8 +13,10 @@ import (
 
 // CtorInfo describes one constructor of a finite algebraic type.
 type CtorInfo struct {
-	Name  string
-	Arity int
+	Name       string
+	Arity      int
+	FieldNames []string
+	FieldTypes []types.Type
 }
 
 // TypeLookup supplies finite constructor sets for sum types and records.
@@ -109,12 +111,20 @@ func lowerPat(p ast.Pattern, ty types.Type, lookup TypeLookup) pat {
 		}
 		return pat{ctor: fmt.Sprintf("tuple#%d", len(x.Elems)), args: args}
 	case *ast.ListPat:
+		var elemTy types.Type
+		if con, ok := types.Prune(ty).(*types.Con); ok && con.Name == "List" && len(con.Args) == 1 {
+			elemTy = con.Args[0]
+		}
 		if !x.HasRest {
 			args := make([]pat, len(x.Elems))
 			for i, el := range x.Elems {
-				args[i] = lowerPat(el, nil, lookup)
+				args[i] = lowerPat(el, elemTy, lookup)
 			}
 			return pat{ctor: fmt.Sprintf("list#%d", len(x.Elems)), args: args}
+		}
+		if len(x.Elems) == 0 {
+			// `[..rest]` matches every list!
+			return wild()
 		}
 		return pat{ctor: fmt.Sprintf("list>=%d", len(x.Elems))}
 	case *ast.CtorPat:
@@ -122,23 +132,39 @@ func lowerPat(p ast.Pattern, ty types.Type, lookup TypeLookup) pat {
 		if x.Qual != "" {
 			name = x.Qual + "." + x.Name
 		}
-		// Normalize unqualified names against known constructors of ty if available.
 		arity := len(x.Fields)
+		var matched *CtorInfo
 		if ctors, finite := lookup(ty); finite {
-			for _, c := range ctors {
+			for i := range ctors {
+				c := &ctors[i]
 				if c.Name == name || c.Name == x.Name || strings.HasSuffix(c.Name, "."+x.Name) {
 					name = c.Name
 					arity = c.Arity
+					matched = c
 					break
 				}
 			}
 		}
 		args := make([]pat, arity)
 		for i := range args {
-			if i < len(x.Fields) {
-				args[i] = lowerPat(x.Fields[i].Pat, nil, lookup)
-			} else {
-				args[i] = wild()
+			args[i] = wild()
+		}
+		for i, f := range x.Fields {
+			idx := i
+			if f.Name != "" && matched != nil {
+				for j, fn := range matched.FieldNames {
+					if fn == f.Name {
+						idx = j
+						break
+					}
+				}
+			}
+			if idx < arity {
+				var fty types.Type
+				if matched != nil && idx < len(matched.FieldTypes) {
+					fty = matched.FieldTypes[idx]
+				}
+				args[idx] = lowerPat(f.Pat, fty, lookup)
 			}
 		}
 		return pat{ctor: name, args: args}
@@ -157,14 +183,84 @@ func ctorUniverse(ty types.Type, lookup TypeLookup) ([]CtorInfo, bool) {
 			return []CtorInfo{{Name: "true", Arity: 0}, {Name: "false", Arity: 0}}, true
 		case "Unit":
 			return []CtorInfo{{Name: "()", Arity: 0}}, true
-		case "Int", "Float", "Char", "String", "Bytes", "List", "Map", "Set":
+		case "Int", "Float", "Char", "String", "Bytes", "Map", "Set":
 			return nil, false
 		}
 	}
 	if tup, ok := ty.(*types.Tuple); ok {
-		return []CtorInfo{{Name: fmt.Sprintf("tuple#%d", len(tup.Elems)), Arity: len(tup.Elems)}}, true
+		return []CtorInfo{{Name: fmt.Sprintf("tuple#%d", len(tup.Elems)), Arity: len(tup.Elems), FieldTypes: tup.Elems}}, true
 	}
 	return lookup(ty)
+}
+
+func listRestCovers(matrix [][]pat) (covered bool, missing string) {
+	// Check if matrix has list>=k and all exact lengths 0..k-1 are covered with wildcard elems.
+	minRest := -1
+	exact := map[int]bool{}
+	var collect func(p pat)
+	collect = func(p pat) {
+		if p.wild {
+			minRest = 0
+			return
+		}
+		if len(p.or) > 0 {
+			for _, alt := range p.or {
+				collect(alt)
+			}
+			return
+		}
+		if strings.HasPrefix(p.ctor, "list>=") {
+			var k int
+			if _, err := fmt.Sscanf(p.ctor, "list>=%d", &k); err == nil {
+				if minRest < 0 || k < minRest {
+					minRest = k
+				}
+			}
+		} else if strings.HasPrefix(p.ctor, "list#") {
+			allWild := true
+			for _, a := range p.args {
+				if !a.wild {
+					allWild = false
+					break
+				}
+			}
+			if allWild {
+				var k int
+				if _, err := fmt.Sscanf(p.ctor, "list#%d", &k); err == nil {
+					exact[k] = true
+				}
+			}
+		}
+	}
+	for _, row := range matrix {
+		if len(row) > 0 {
+			collect(row[0])
+		}
+	}
+	if minRest < 0 {
+		return false, ""
+	}
+	for i := 0; i < minRest; i++ {
+		if !exact[i] {
+			if i == 0 {
+				return false, "[]"
+			}
+			return false, "[" + strings.TrimSuffix(strings.Repeat("_, ", i), ", ") + "]"
+		}
+	}
+	return true, ""
+}
+
+func isListType(ty types.Type) bool {
+	con, ok := types.Prune(ty).(*types.Con)
+	return ok && con.Name == "List"
+}
+
+func ctorFieldTypes(c CtorInfo) []types.Type {
+	if len(c.FieldTypes) == c.Arity {
+		return c.FieldTypes
+	}
+	return repeatNilType(c.Arity)
 }
 
 func useful(matrix [][]pat, row []pat, colTypes []types.Type, lookup TypeLookup) bool {
@@ -185,13 +281,18 @@ func useful(matrix [][]pat, row []pat, colTypes []types.Type, lookup TypeLookup)
 		return false
 	}
 	if first.wild {
+		if isListType(colTypes[0]) {
+			if ok, _ := listRestCovers(matrix); ok {
+				return false
+			}
+		}
 		ctors, finite := ctorUniverse(colTypes[0], lookup)
 		used := headCtors(matrix)
 		if finite && allPresent(ctors, used) {
 			for _, c := range ctors {
 				specMat := specializeMatrix(matrix, c.Name, c.Arity)
 				specRow := append(repeatWild(c.Arity), row[1:]...)
-				specTypes := append(repeatNilType(c.Arity), colTypes[1:]...)
+				specTypes := append(append([]types.Type{}, ctorFieldTypes(c)...), colTypes[1:]...)
 				if useful(specMat, specRow, specTypes, lookup) {
 					return true
 				}
@@ -201,9 +302,40 @@ func useful(matrix [][]pat, row []pat, colTypes []types.Type, lookup TypeLookup)
 		defMat := defaultMatrix(matrix)
 		return useful(defMat, row[1:], colTypes[1:], lookup)
 	}
+	// Exact list#n is subsumed if list>=k (k <= n) already exists in matrix!
+	if strings.HasPrefix(first.ctor, "list#") {
+		var n int
+		if _, err := fmt.Sscanf(first.ctor, "list#%d", &n); err == nil {
+			for _, mr := range matrix {
+				if len(mr) == 0 {
+					continue
+				}
+				if strings.HasPrefix(mr[0].ctor, "list>=") {
+					var k int
+					if _, err := fmt.Sscanf(mr[0].ctor, "list>=%d", &k); err == nil && k <= n {
+						if !useful([][]pat{mr[1:]}, row[1:], colTypes[1:], lookup) {
+							return false
+						}
+					}
+				}
+			}
+		}
+	}
+	var ftypes []types.Type
+	if ctors, finite := ctorUniverse(colTypes[0], lookup); finite {
+		for _, c := range ctors {
+			if c.Name == first.ctor {
+				ftypes = ctorFieldTypes(c)
+				break
+			}
+		}
+	}
+	if len(ftypes) < len(first.args) {
+		ftypes = repeatNilType(len(first.args))
+	}
 	specMat := specializeMatrix(matrix, first.ctor, len(first.args))
 	specRow := append(append([]pat{}, first.args...), row[1:]...)
-	specTypes := append(repeatNilType(len(first.args)), colTypes[1:]...)
+	specTypes := append(append([]types.Type{}, ftypes[:len(first.args)]...), colTypes[1:]...)
 	return useful(specMat, specRow, specTypes, lookup)
 }
 
@@ -217,12 +349,19 @@ func findWitness(matrix [][]pat, colTypes []types.Type, lookup TypeLookup) ([]pa
 	if len(matrix) == 0 {
 		return repeatWild(len(colTypes)), true
 	}
+	if isListType(colTypes[0]) {
+		if ok, miss := listRestCovers(matrix); ok {
+			return nil, false
+		} else if miss != "" {
+			return append([]pat{{ctor: miss}}, repeatWild(len(colTypes)-1)...), true
+		}
+	}
 	ctors, finite := ctorUniverse(colTypes[0], lookup)
 	used := headCtors(matrix)
 	if finite && allPresent(ctors, used) {
 		for _, c := range ctors {
 			specMat := specializeMatrix(matrix, c.Name, c.Arity)
-			specTypes := append(repeatNilType(c.Arity), colTypes[1:]...)
+			specTypes := append(append([]types.Type{}, ctorFieldTypes(c)...), colTypes[1:]...)
 			if w, ok := findWitness(specMat, specTypes, lookup); ok {
 				return append([]pat{{ctor: c.Name, args: w[:c.Arity]}}, w[c.Arity:]...), true
 			}

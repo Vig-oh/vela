@@ -140,13 +140,85 @@ func PruneRow(r *Row) *Row {
 	return &Row{Effects: dedupEffects(effs), Tail: tail}
 }
 
+func effectCanonicalKey(e Effect) string {
+	var sb strings.Builder
+	sb.WriteString(e.Name)
+	if len(e.Args) > 0 {
+		sb.WriteByte('[')
+		for i, a := range e.Args {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			writeTypeKey(&sb, a)
+		}
+		sb.WriteByte(']')
+	}
+	return sb.String()
+}
+
+func writeTypeKey(sb *strings.Builder, t Type) {
+	t = Prune(t)
+	if t == nil {
+		sb.WriteString("Unit")
+		return
+	}
+	switch x := t.(type) {
+	case *Var:
+		fmt.Fprintf(sb, "$v%d", x.ID)
+	case *Con:
+		sb.WriteString(x.Name)
+		if len(x.Args) > 0 {
+			sb.WriteByte('[')
+			for i, a := range x.Args {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				writeTypeKey(sb, a)
+			}
+			sb.WriteByte(']')
+		}
+	case *Tuple:
+		sb.WriteByte('(')
+		for i, a := range x.Elems {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			writeTypeKey(sb, a)
+		}
+		sb.WriteByte(')')
+	case *Fn:
+		sb.WriteString("fn(")
+		for i, p := range x.Params {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			writeTypeKey(sb, p)
+		}
+		sb.WriteString(")->")
+		writeTypeKey(sb, x.Ret)
+		if x.Effects != nil {
+			r := PruneRow(x.Effects)
+			sb.WriteByte('!')
+			for i, ef := range r.Effects {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(effectCanonicalKey(ef))
+			}
+			if r.Tail != nil {
+				fmt.Fprintf(sb, "|$r%d", r.Tail.ID)
+			}
+		}
+	}
+}
+
 func dedupEffects(in []Effect) []Effect {
 	if len(in) == 0 {
 		return nil
 	}
 	seen := make(map[string]Effect, len(in))
 	for _, e := range in {
-		seen[e.Key()] = e
+		seen[effectCanonicalKey(e)] = e
 	}
 	keys := make([]string, 0, len(seen))
 	for k := range seen {
@@ -224,7 +296,58 @@ func Occurs(v *Var, t Type) bool {
 					}
 				}
 			}
+			if r.Tail != nil && r.Tail.Level > v.Level {
+				r.Tail.Level = v.Level
+			}
 		}
+	}
+	return false
+}
+
+// RowOccurs reports whether rv appears free inside r (preventing cyclic row tails).
+func RowOccurs(rv *RowVar, r *Row) bool {
+	if r == nil {
+		return false
+	}
+	pr := PruneRow(r)
+	if pr.Tail == rv {
+		return true
+	}
+	for _, eff := range pr.Effects {
+		for _, a := range eff.Args {
+			if typeContainsRowVar(rv, a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func typeContainsRowVar(rv *RowVar, t Type) bool {
+	t = Prune(t)
+	switch x := t.(type) {
+	case *Con:
+		for _, a := range x.Args {
+			if typeContainsRowVar(rv, a) {
+				return true
+			}
+		}
+	case *Tuple:
+		for _, a := range x.Elems {
+			if typeContainsRowVar(rv, a) {
+				return true
+			}
+		}
+	case *Fn:
+		for _, p := range x.Params {
+			if typeContainsRowVar(rv, p) {
+				return true
+			}
+		}
+		if typeContainsRowVar(rv, x.Ret) {
+			return true
+		}
+		return RowOccurs(rv, x.Effects)
 	}
 	return false
 }
@@ -298,6 +421,66 @@ func (e *Env) Unify(a, b Type) error {
 	return fmt.Errorf("expected %s, found %s", Pretty(a), Pretty(b))
 }
 
+type varLinkBackup struct {
+	v     *Var
+	link  Type
+	level int
+}
+
+type rowLinkBackup struct {
+	rv    *RowVar
+	link  *Row
+	level int
+}
+
+type trail struct {
+	vars []varLinkBackup
+	rows []rowLinkBackup
+}
+
+func (tr *trail) snapshot(t Type) {
+	t = Prune(t)
+	switch x := t.(type) {
+	case *Var:
+		tr.vars = append(tr.vars, varLinkBackup{v: x, link: x.Link, level: x.Level})
+	case *Con:
+		for _, a := range x.Args {
+			tr.snapshot(a)
+		}
+	case *Tuple:
+		for _, a := range x.Elems {
+			tr.snapshot(a)
+		}
+	case *Fn:
+		for _, p := range x.Params {
+			tr.snapshot(p)
+		}
+		tr.snapshot(x.Ret)
+		if x.Effects != nil {
+			r := PruneRow(x.Effects)
+			for _, ef := range r.Effects {
+				for _, a := range ef.Args {
+					tr.snapshot(a)
+				}
+			}
+			if r.Tail != nil {
+				tr.rows = append(tr.rows, rowLinkBackup{rv: r.Tail, link: r.Tail.Link, level: r.Tail.Level})
+			}
+		}
+	}
+}
+
+func (tr *trail) rollback() {
+	for i := len(tr.vars) - 1; i >= 0; i-- {
+		tr.vars[i].v.Link = tr.vars[i].link
+		tr.vars[i].v.Level = tr.vars[i].level
+	}
+	for i := len(tr.rows) - 1; i >= 0; i-- {
+		tr.rows[i].rv.Link = tr.rows[i].link
+		tr.rows[i].rv.Level = tr.rows[i].level
+	}
+}
+
 // UnifyRow performs set-based Rémy-style row unification.
 func (e *Env) UnifyRow(a, b *Row) error {
 	ra := PruneRow(a)
@@ -306,7 +489,7 @@ func (e *Env) UnifyRow(a, b *Row) error {
 		return nil
 	}
 
-	// Partition effects into shared, onlyA, onlyB by name (unifying args when names match).
+	// Partition effects into shared, onlyA, onlyB by name (rolling back failed speculative unifications).
 	bUsed := make([]bool, len(rb.Effects))
 	var onlyA []Effect
 	for _, ea := range ra.Effects {
@@ -315,7 +498,11 @@ func (e *Env) UnifyRow(a, b *Row) error {
 			if bUsed[j] || ea.Name != eb.Name || len(ea.Args) != len(eb.Args) {
 				continue
 			}
-			// Match effect arguments
+			var tr trail
+			for k := range ea.Args {
+				tr.snapshot(ea.Args[k])
+				tr.snapshot(eb.Args[k])
+			}
 			ok := true
 			for k := range ea.Args {
 				if err := e.Unify(ea.Args[k], eb.Args[k]); err != nil {
@@ -328,6 +515,7 @@ func (e *Env) UnifyRow(a, b *Row) error {
 				matched = true
 				break
 			}
+			tr.rollback()
 		}
 		if !matched {
 			onlyA = append(onlyA, ea)
@@ -368,7 +556,12 @@ func (e *Env) UnifyRow(a, b *Row) error {
 
 	if ra.Tail != nil && rb.Tail != nil {
 		if ra.Tail == rb.Tail {
-			return nil
+			return fmt.Errorf("recursive or mismatched effect row %s vs %s", FormatRow(ra), FormatRow(rb))
+		}
+		newA := &Row{Effects: onlyB}
+		newB := &Row{Effects: onlyA}
+		if RowOccurs(ra.Tail, newA) || RowOccurs(rb.Tail, newB) {
+			return fmt.Errorf("infinite recursive effect row: %s vs %s", FormatRow(ra), FormatRow(rb))
 		}
 		lvl := ra.Tail.Level
 		if rb.Tail.Level < lvl {
@@ -380,10 +573,18 @@ func (e *Env) UnifyRow(a, b *Row) error {
 		return nil
 	}
 	if ra.Tail != nil {
-		ra.Tail.Link = &Row{Effects: onlyB}
+		target := &Row{Effects: onlyB}
+		if RowOccurs(ra.Tail, target) {
+			return fmt.Errorf("infinite recursive effect row: %s vs %s", FormatRow(ra), FormatRow(rb))
+		}
+		ra.Tail.Link = target
 		return nil
 	}
-	rb.Tail.Link = &Row{Effects: onlyA}
+	target := &Row{Effects: onlyA}
+	if RowOccurs(rb.Tail, target) {
+		return fmt.Errorf("infinite recursive effect row: %s vs %s", FormatRow(ra), FormatRow(rb))
+	}
+	rb.Tail.Link = target
 	return nil
 }
 

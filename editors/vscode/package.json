@@ -2,7 +2,7 @@
   "name": "vela",
   "displayName": "Vela Language Support",
   "description": "Syntax highlighting, live diagnostics, hover types, go-to-definition, formatting, and run/test/build commands for the Vela programming language.",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "publisher": "vela-lang",
   "license": "MIT",
   "engines": {

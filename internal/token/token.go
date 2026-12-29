@@ -92,11 +92,12 @@ const (
 	Star    // *
 	Slash   // /
 	Percent // %
-	PlusEq  // +=
-	MinusEq // -=
-	StarEq  // *=
-	SlashEq // /=
-	Bang    // !
+	PlusEq    // +=
+	MinusEq   // -=
+	StarEq    // *=
+	SlashEq   // /=
+	PercentEq // %=
+	Bang      // !
 	AmpAmp  // &&
 	Pipe2   // ||
 )
@@ -173,11 +174,12 @@ var kindNames = map[Kind]string{
 	Star:     "*",
 	Slash:    "/",
 	Percent:  "%",
-	PlusEq:   "+=",
-	MinusEq:  "-=",
-	StarEq:   "*=",
-	SlashEq:  "/=",
-	Bang:     "!",
+	PlusEq:    "+=",
+	MinusEq:   "-=",
+	StarEq:    "*=",
+	SlashEq:   "/=",
+	PercentEq: "%=",
+	Bang:      "!",
 	AmpAmp:   "&&",
 	Pipe2:    "||",
 }

@@ -21,21 +21,81 @@ func Format(name, src string) (string, *diag.Bag) {
 	if bag.HasErrors() {
 		return src, &bag
 	}
+	cs := &commentState{
+		comments:     file.Comments,
+		attachedDocs: collectAttachedDocs(file),
+	}
 	f := &formatter{
-		file:     sf,
-		comments: file.Comments,
+		file: sf,
+		cs:   cs,
 	}
 	f.formatFile(file)
 	out := strings.TrimRight(f.sb.String(), "\n") + "\n"
 	return out, &bag
 }
 
+type commentState struct {
+	comments     []token.Comment
+	cIdx         int
+	attachedDocs map[string]int
+}
+
+func addDocLines(m map[string]int, doc string) {
+	if doc == "" {
+		return
+	}
+	for _, ln := range strings.Split(doc, "\n") {
+		m[strings.TrimSpace(ln)]++
+	}
+}
+
+func collectAttachedDocs(file *ast.File) map[string]int {
+	m := map[string]int{}
+	var walkDecl func(d ast.Decl)
+	walkDecl = func(d ast.Decl) {
+		switch x := d.(type) {
+		case *ast.FnDecl:
+			addDocLines(m, x.Doc)
+		case *ast.TypeDecl:
+			addDocLines(m, x.Doc)
+			for _, fl := range x.Fields {
+				addDocLines(m, fl.Doc)
+			}
+			for _, v := range x.Variants {
+				addDocLines(m, v.Doc)
+			}
+		case *ast.TraitDecl:
+			addDocLines(m, x.Doc)
+			for _, md := range x.Methods {
+				walkDecl(md)
+			}
+		case *ast.ImplDecl:
+			addDocLines(m, x.Doc)
+			for _, md := range x.Methods {
+				walkDecl(md)
+			}
+		case *ast.EffectDecl:
+			addDocLines(m, x.Doc)
+			for _, op := range x.Ops {
+				walkDecl(op)
+			}
+		case *ast.LetDecl:
+			addDocLines(m, x.Doc)
+		case *ast.TestDecl:
+			addDocLines(m, x.Doc)
+		}
+	}
+	for _, d := range file.Decls {
+		walkDecl(d)
+	}
+	return m
+}
+
 type formatter struct {
-	file     *span.File
-	comments []token.Comment
-	cIdx     int
-	sb       strings.Builder
-	indent   int
+	file   *span.File
+	cs     *commentState
+	sb     strings.Builder
+	indent int
 }
 
 func (f *formatter) writeIndent() {
@@ -45,20 +105,60 @@ func (f *formatter) writeIndent() {
 }
 
 func (f *formatter) emitCommentsBefore(line int) {
-	for f.cIdx < len(f.comments) {
-		c := f.comments[f.cIdx]
-		if c.Span.StartPos().Line >= line {
+	if f.cs == nil {
+		return
+	}
+	var lastDocEnd int
+	for f.cs.cIdx < len(f.cs.comments) {
+		c := f.cs.comments[f.cs.cIdx]
+		pos := c.Span.StartPos()
+		if pos.Line >= line {
+			break
+		}
+		// Leave column-1 comments for the enclosing top-level scope rather than indenting them into a block.
+		if f.indent > 0 && pos.Col <= 1 {
 			break
 		}
 		if c.Doc {
-			// Doc comments are emitted directly from node.Doc to stay cleanly attached.
-			f.cIdx++
-			continue
+			// Skip doc comments that will be emitted directly from their attached AST node.
+			txt := strings.TrimSpace(strings.TrimPrefix(strings.TrimRight(c.Text, " \t"), "///"))
+			if f.cs.attachedDocs[txt] > 0 {
+				f.cs.attachedDocs[txt]--
+				f.cs.cIdx++
+				continue
+			}
+			lastDocEnd = c.Span.EndPos().Line
+		} else {
+			lastDocEnd = 0
 		}
 		f.writeIndent()
 		f.sb.WriteString(strings.TrimRight(c.Text, " \t"))
 		f.sb.WriteByte('\n')
-		f.cIdx++
+		f.cs.cIdx++
+	}
+	if lastDocEnd > 0 && line < (1<<29) && lastDocEnd+1 < line {
+		f.sb.WriteByte('\n')
+	}
+}
+
+func (f *formatter) emitCommentsUpTo(line int) {
+	if f.cs == nil {
+		return
+	}
+	f.emitCommentsBefore(line + 1)
+}
+
+func (f *formatter) emitTrailingComment(line int) {
+	if f.cs == nil {
+		return
+	}
+	if f.cs.cIdx < len(f.cs.comments) {
+		c := f.cs.comments[f.cs.cIdx]
+		if !c.Doc && c.Span.StartPos().Line == line {
+			f.sb.WriteString("  ")
+			f.sb.WriteString(strings.TrimRight(c.Text, " \t"))
+			f.cs.cIdx++
+		}
 	}
 }
 
@@ -85,6 +185,7 @@ func (f *formatter) formatFile(file *ast.File) {
 		} else if len(imp.Items) > 0 {
 			f.sb.WriteString(".{" + strings.Join(imp.Items, ", ") + "}")
 		}
+		f.emitTrailingComment(imp.Span.StartPos().Line)
 		f.sb.WriteByte('\n')
 	}
 	if len(file.Imports) > 0 && len(file.Decls) > 0 {
@@ -115,6 +216,7 @@ func (f *formatter) formatAttrs(attrs []*ast.Attr) {
 			}
 			f.sb.WriteByte(')')
 		}
+		f.emitTrailingComment(a.Span.StartPos().Line)
 		f.sb.WriteByte('\n')
 	}
 }
@@ -130,13 +232,16 @@ func (f *formatter) formatDecl(d ast.Decl) {
 		}
 		f.writeFnHeader(x)
 		if x.Body == nil {
+			f.emitTrailingComment(x.Span.StartPos().Line)
 			f.sb.WriteByte('\n')
 			return
 		}
 		if len(x.Contracts) > 0 {
+			f.emitTrailingComment(x.Span.StartPos().Line)
 			f.sb.WriteByte('\n')
 			f.indent++
 			for _, con := range x.Contracts {
+				f.emitCommentsBefore(con.Span.StartPos().Line)
 				f.writeIndent()
 				if con.IsEnsures {
 					f.sb.WriteString("ensures ")
@@ -144,16 +249,25 @@ func (f *formatter) formatDecl(d ast.Decl) {
 					f.sb.WriteString("requires ")
 				}
 				f.sb.WriteString(f.exprStr(con.Expr))
+				f.emitTrailingComment(con.Span.EndPos().Line)
 				f.sb.WriteByte('\n')
 			}
 			f.indent--
-			f.writeIndent()
 		}
 		if blk, ok := x.Body.(*ast.BlockExpr); ok {
-			f.sb.WriteString(":\n")
+			if len(x.Contracts) > 0 {
+				f.writeIndent()
+			}
+			f.sb.WriteString(":")
+			if len(x.Contracts) == 0 {
+				f.emitTrailingComment(x.Span.StartPos().Line)
+			}
+			f.sb.WriteByte('\n')
 			f.formatBlock(blk)
 		} else {
-			f.sb.WriteString(" = " + f.exprStr(x.Body) + "\n")
+			f.sb.WriteString(" = " + f.exprStr(x.Body))
+			f.emitTrailingComment(x.Body.GetSpan().EndPos().Line)
+			f.sb.WriteByte('\n')
 		}
 	case *ast.TypeDecl:
 		f.emitDoc(x.Doc)
@@ -165,26 +279,38 @@ func (f *formatter) formatDecl(d ast.Decl) {
 		f.sb.WriteString("type " + x.Name + formatTypeParams(x.TypeParams))
 		switch x.Kind {
 		case ast.TypeDistinct:
-			f.sb.WriteString(" = distinct " + formatType(x.Target) + "\n")
+			f.sb.WriteString(" = distinct " + formatType(x.Target))
+			f.emitTrailingComment(x.Span.StartPos().Line)
+			f.sb.WriteByte('\n')
 		case ast.TypeAlias:
-			f.sb.WriteString(" = " + formatType(x.Target) + "\n")
+			f.sb.WriteString(" = " + formatType(x.Target))
+			f.emitTrailingComment(x.Span.StartPos().Line)
+			f.sb.WriteByte('\n')
 		case ast.TypeRecord:
-			f.sb.WriteString(":\n")
+			f.sb.WriteString(":")
+			f.emitTrailingComment(x.Span.StartPos().Line)
+			f.sb.WriteByte('\n')
 			f.indent++
 			for _, fl := range x.Fields {
+				f.emitCommentsBefore(fl.Span.StartPos().Line)
 				f.emitDoc(fl.Doc)
 				f.writeIndent()
 				f.sb.WriteString(fl.Name + ": " + formatType(fl.Type))
 				if fl.Default != nil {
 					f.sb.WriteString(" = " + f.exprStr(fl.Default))
 				}
+				f.emitTrailingComment(fl.Span.EndPos().Line)
 				f.sb.WriteByte('\n')
 			}
+			f.emitCommentsUpTo(x.Span.EndPos().Line)
 			f.indent--
 		case ast.TypeSum:
-			f.sb.WriteString(":\n")
+			f.sb.WriteString(":")
+			f.emitTrailingComment(x.Span.StartPos().Line)
+			f.sb.WriteByte('\n')
 			f.indent++
 			for _, v := range x.Variants {
+				f.emitCommentsBefore(v.Span.StartPos().Line)
 				f.emitDoc(v.Doc)
 				f.writeIndent()
 				f.sb.WriteString(v.Name)
@@ -201,8 +327,10 @@ func (f *formatter) formatDecl(d ast.Decl) {
 					}
 					f.sb.WriteByte(')')
 				}
+				f.emitTrailingComment(v.Span.EndPos().Line)
 				f.sb.WriteByte('\n')
 			}
+			f.emitCommentsUpTo(x.Span.EndPos().Line)
 			f.indent--
 		}
 	case *ast.TraitDecl:
@@ -220,11 +348,15 @@ func (f *formatter) formatDecl(d ast.Decl) {
 			}
 			f.sb.WriteString(": " + strings.Join(parts, " + "))
 		}
-		f.sb.WriteString(":\n")
+		f.sb.WriteString(":")
+		f.emitTrailingComment(x.Span.StartPos().Line)
+		f.sb.WriteByte('\n')
 		f.indent++
 		for _, m := range x.Methods {
+			f.emitCommentsBefore(m.Span.StartPos().Line)
 			f.formatDecl(m)
 		}
+		f.emitCommentsUpTo(x.Span.EndPos().Line)
 		f.indent--
 	case *ast.ImplDecl:
 		f.emitDoc(x.Doc)
@@ -234,14 +366,18 @@ func (f *formatter) formatDecl(d ast.Decl) {
 		if x.Trait != nil {
 			f.sb.WriteString(formatType(x.Trait) + " for ")
 		}
-		f.sb.WriteString(formatType(x.Target) + ":\n")
+		f.sb.WriteString(formatType(x.Target) + ":")
+		f.emitTrailingComment(x.Span.StartPos().Line)
+		f.sb.WriteByte('\n')
 		f.indent++
 		for i, m := range x.Methods {
 			if i > 0 {
 				f.sb.WriteByte('\n')
 			}
+			f.emitCommentsBefore(m.Span.StartPos().Line)
 			f.formatDecl(m)
 		}
+		f.emitCommentsUpTo(x.Span.EndPos().Line)
 		f.indent--
 	case *ast.EffectDecl:
 		f.emitDoc(x.Doc)
@@ -250,11 +386,15 @@ func (f *formatter) formatDecl(d ast.Decl) {
 		if x.Pub {
 			f.sb.WriteString("pub ")
 		}
-		f.sb.WriteString("effect " + x.Name + formatTypeParams(x.TypeParams) + ":\n")
+		f.sb.WriteString("effect " + x.Name + formatTypeParams(x.TypeParams) + ":")
+		f.emitTrailingComment(x.Span.StartPos().Line)
+		f.sb.WriteByte('\n')
 		f.indent++
 		for _, op := range x.Ops {
+			f.emitCommentsBefore(op.Span.StartPos().Line)
 			f.formatDecl(op)
 		}
+		f.emitCommentsUpTo(x.Span.EndPos().Line)
 		f.indent--
 	case *ast.LetDecl:
 		f.emitDoc(x.Doc)
@@ -267,11 +407,15 @@ func (f *formatter) formatDecl(d ast.Decl) {
 		if x.Type != nil {
 			f.sb.WriteString(": " + formatType(x.Type))
 		}
-		f.sb.WriteString(" = " + f.exprStr(x.Value) + "\n")
+		f.sb.WriteString(" = " + f.exprStr(x.Value))
+		f.emitTrailingComment(x.Span.EndPos().Line)
+		f.sb.WriteByte('\n')
 	case *ast.TestDecl:
 		f.emitDoc(x.Doc)
 		f.writeIndent()
-		f.sb.WriteString(fmt.Sprintf("test %q:\n", x.Name))
+		f.sb.WriteString(fmt.Sprintf("test %q:", x.Name))
+		f.emitTrailingComment(x.Span.StartPos().Line)
+		f.sb.WriteByte('\n')
 		f.formatBlock(x.Body)
 	}
 }
@@ -302,6 +446,7 @@ func (f *formatter) formatBlock(blk *ast.BlockExpr) {
 		f.emitCommentsBefore(st.GetSpan().StartPos().Line)
 		f.formatStmt(st)
 	}
+	f.emitCommentsUpTo(blk.Span.EndPos().Line)
 	f.indent--
 }
 
@@ -317,18 +462,46 @@ func (f *formatter) formatStmt(st ast.Stmt) {
 		if x.Type != nil {
 			f.sb.WriteString(": " + formatType(x.Type))
 		}
-		f.sb.WriteString(" = " + f.exprStr(x.Value) + "\n")
+		f.sb.WriteString(" = " + f.exprStr(x.Value))
+		if x.Value == nil || !isBlockExpr(x.Value) {
+			f.emitTrailingComment(x.Span.EndPos().Line)
+		}
+		f.sb.WriteByte('\n')
 	case *ast.AssignStmt:
-		f.sb.WriteString(x.Target + " " + x.Op + " " + f.exprStr(x.Value) + "\n")
+		f.sb.WriteString(x.Target + " " + x.Op + " " + f.exprStr(x.Value))
+		f.emitTrailingComment(x.Span.EndPos().Line)
+		f.sb.WriteByte('\n')
 	case *ast.ForStmt:
-		f.sb.WriteString("for " + formatPat(x.Pat) + " in " + f.exprStr(x.Iter) + ":\n")
+		f.sb.WriteString("for " + formatPat(x.Pat) + " in " + f.exprStr(x.Iter) + ":")
+		f.emitTrailingComment(x.Span.StartPos().Line)
+		f.sb.WriteByte('\n')
 		f.formatBlock(x.Body)
 	case *ast.WhileStmt:
-		f.sb.WriteString("while " + f.exprStr(x.Cond) + ":\n")
+		f.sb.WriteString("while " + f.exprStr(x.Cond) + ":")
+		f.emitTrailingComment(x.Span.StartPos().Line)
+		f.sb.WriteByte('\n')
 		f.formatBlock(x.Body)
 	case *ast.ExprStmt:
-		f.sb.WriteString(f.exprStr(x.Expr) + "\n")
+		f.sb.WriteString(f.exprStr(x.Expr))
+		if !isBlockExpr(x.Expr) {
+			f.emitTrailingComment(x.Span.EndPos().Line)
+		}
+		f.sb.WriteByte('\n')
 	}
+}
+
+func isBlockExpr(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.BlockExpr, *ast.MatchExpr, *ast.HandleExpr, *ast.ScopeExpr:
+		return true
+	case *ast.IfExpr:
+		_, ok := x.Then.(*ast.BlockExpr)
+		return ok
+	case *ast.LambdaExpr:
+		_, ok := x.Body.(*ast.BlockExpr)
+		return ok
+	}
+	return false
 }
 
 func (f *formatter) exprStr(e ast.Expr) string {
@@ -387,9 +560,10 @@ func (f *formatter) exprStr(e ast.Expr) string {
 		}
 		return "(" + strings.Join(parts, ", ") + ")"
 	case *ast.UnaryExpr:
-		return x.Op + f.exprStr(x.Expr)
+		opStr := f.exprStrPrec(x.Expr, 100, "", false)
+		return x.Op + opStr
 	case *ast.BinaryExpr:
-		return f.exprStr(x.Left) + " " + x.Op + " " + f.exprStr(x.Right)
+		return f.exprStrPrec(x, 0, "", false)
 	case *ast.CallExpr:
 		parts := make([]string, len(x.Args))
 		for i, a := range x.Args {
@@ -401,13 +575,13 @@ func (f *formatter) exprStr(e ast.Expr) string {
 				parts[i] = f.exprStr(a.Value)
 			}
 		}
-		return f.exprStr(x.Callee) + "(" + strings.Join(parts, ", ") + ")"
+		return f.exprStrPrec(x.Callee, 100, "", false) + "(" + strings.Join(parts, ", ") + ")"
 	case *ast.FieldExpr:
-		return f.exprStr(x.Obj) + "." + x.Field
+		return f.exprStrPrec(x.Obj, 100, "", false) + "." + x.Field
 	case *ast.IndexExpr:
-		return f.exprStr(x.Obj) + "[" + f.exprStr(x.Index) + "]"
+		return f.exprStrPrec(x.Obj, 100, "", false) + "[" + f.exprStr(x.Index) + "]"
 	case *ast.TryExpr:
-		return f.exprStr(x.Expr) + "?"
+		return f.exprStrPrec(x.Expr, 100, "", false) + "?"
 	case *ast.ReturnExpr:
 		if x.Value == nil {
 			return "return"
@@ -436,28 +610,34 @@ func (f *formatter) exprStr(e ast.Expr) string {
 			ps = "(" + strings.Join(parts, ", ") + ")"
 		}
 		if blk, ok := x.Body.(*ast.BlockExpr); ok {
-			var sub formatter
-			sub.indent = f.indent
-			sub.sb.WriteString(ps + " =>:\n")
+			sub := formatter{file: f.file, cs: f.cs, indent: f.indent}
+			sub.sb.WriteString(ps + " =>:")
+			sub.emitTrailingComment(x.Span.StartPos().Line)
+			sub.sb.WriteByte('\n')
 			sub.formatBlock(blk)
 			return strings.TrimRight(sub.sb.String(), "\n")
 		}
 		return ps + " => " + f.exprStr(x.Body)
 	case *ast.IfExpr:
-		var sub formatter
-		sub.indent = f.indent
+		sub := formatter{file: f.file, cs: f.cs, indent: f.indent}
 		if blk, ok := x.Then.(*ast.BlockExpr); ok {
-			sub.sb.WriteString("if " + f.exprStr(x.Cond) + ":\n")
+			sub.sb.WriteString("if " + f.exprStr(x.Cond) + ":")
+			sub.emitTrailingComment(x.Span.StartPos().Line)
+			sub.sb.WriteByte('\n')
 			sub.formatBlock(blk)
 			if x.Else != nil {
+				sub.emitCommentsBefore(x.Else.GetSpan().StartPos().Line)
 				sub.writeIndent()
 				if eif, ok := x.Else.(*ast.IfExpr); ok {
 					sub.sb.WriteString("else " + sub.exprStr(eif))
 				} else if eblk, ok := x.Else.(*ast.BlockExpr); ok {
-					sub.sb.WriteString("else:\n")
+					sub.sb.WriteString("else:")
+					sub.emitTrailingComment(x.Else.GetSpan().StartPos().Line)
+					sub.sb.WriteByte('\n')
 					sub.formatBlock(eblk)
 				} else {
 					sub.sb.WriteString("else: " + f.exprStr(x.Else))
+					sub.emitTrailingComment(x.Else.GetSpan().EndPos().Line)
 				}
 			}
 			return strings.TrimRight(sub.sb.String(), "\n")
@@ -468,31 +648,42 @@ func (f *formatter) exprStr(e ast.Expr) string {
 		}
 		return out
 	case *ast.MatchExpr:
-		var sub formatter
-		sub.indent = f.indent
-		sub.sb.WriteString("match " + f.exprStr(x.Scrutinee) + ":\n")
+		sub := formatter{file: f.file, cs: f.cs, indent: f.indent}
+		sub.sb.WriteString("match " + f.exprStr(x.Scrutinee) + ":")
+		sub.emitTrailingComment(x.Span.StartPos().Line)
+		sub.sb.WriteByte('\n')
 		sub.indent++
 		for _, arm := range x.Arms {
+			sub.emitCommentsBefore(arm.Span.StartPos().Line)
 			sub.writeIndent()
 			sub.sb.WriteString(formatPat(arm.Pat))
 			if arm.Guard != nil {
 				sub.sb.WriteString(" if " + f.exprStr(arm.Guard))
 			}
 			if blk, ok := arm.Body.(*ast.BlockExpr); ok {
-				sub.sb.WriteString(":\n")
+				sub.sb.WriteString(":")
+				sub.emitTrailingComment(arm.Span.StartPos().Line)
+				sub.sb.WriteByte('\n')
 				sub.formatBlock(blk)
 			} else {
-				sub.sb.WriteString(": " + sub.exprStr(arm.Body) + "\n")
+				sub.sb.WriteString(": " + sub.exprStr(arm.Body))
+				if !isBlockExpr(arm.Body) {
+					sub.emitTrailingComment(arm.Span.EndPos().Line)
+				}
+				sub.sb.WriteByte('\n')
 			}
 		}
+		sub.emitCommentsUpTo(x.Span.EndPos().Line)
 		sub.indent--
 		return strings.TrimRight(sub.sb.String(), "\n")
 	case *ast.HandleExpr:
-		var sub formatter
-		sub.indent = f.indent
-		sub.sb.WriteString("handle " + f.exprStr(x.Expr) + ":\n")
+		sub := formatter{file: f.file, cs: f.cs, indent: f.indent}
+		sub.sb.WriteString("handle " + f.exprStr(x.Expr) + ":")
+		sub.emitTrailingComment(x.Span.StartPos().Line)
+		sub.sb.WriteByte('\n')
 		sub.indent++
 		for _, arm := range x.Arms {
+			sub.emitCommentsBefore(arm.Span.StartPos().Line)
 			sub.writeIndent()
 			if arm.IsReturn {
 				sub.sb.WriteString("return ")
@@ -511,23 +702,30 @@ func (f *formatter) exprStr(e ast.Expr) string {
 				sub.sb.WriteString(strings.Join(parts, ", ") + ")")
 			}
 			if blk, ok := arm.Body.(*ast.BlockExpr); ok {
-				sub.sb.WriteString(" =>\n")
+				sub.sb.WriteString(" =>")
+				sub.emitTrailingComment(arm.Span.StartPos().Line)
+				sub.sb.WriteByte('\n')
 				sub.formatBlock(blk)
 			} else {
-				sub.sb.WriteString(" => " + sub.exprStr(arm.Body) + "\n")
+				sub.sb.WriteString(" => " + sub.exprStr(arm.Body))
+				if !isBlockExpr(arm.Body) {
+					sub.emitTrailingComment(arm.Span.EndPos().Line)
+				}
+				sub.sb.WriteByte('\n')
 			}
 		}
+		sub.emitCommentsUpTo(x.Span.EndPos().Line)
 		sub.indent--
 		return strings.TrimRight(sub.sb.String(), "\n")
 	case *ast.ScopeExpr:
-		var sub formatter
-		sub.indent = f.indent
-		sub.sb.WriteString("scope " + x.Name + ":\n")
+		sub := formatter{file: f.file, cs: f.cs, indent: f.indent}
+		sub.sb.WriteString("scope " + x.Name + ":")
+		sub.emitTrailingComment(x.Span.StartPos().Line)
+		sub.sb.WriteByte('\n')
 		sub.formatBlock(x.Body)
 		return strings.TrimRight(sub.sb.String(), "\n")
 	case *ast.BlockExpr:
-		var sub formatter
-		sub.indent = f.indent
+		sub := formatter{file: f.file, cs: f.cs, indent: f.indent}
 		sub.formatBlock(x)
 		return strings.TrimRight(sub.sb.String(), "\n")
 	}
@@ -681,4 +879,55 @@ func escapeStr(s string) string {
 		"}", "\\}",
 	)
 	return r.Replace(s)
+}
+
+func binPrec(op string) (prec int, nonAssoc bool, rightAssoc bool) {
+	switch op {
+	case "|>":
+		return 10, false, false
+	case "??":
+		return 20, false, true
+	case "||":
+		return 30, false, false
+	case "&&":
+		return 40, false, false
+	case "==", "!=", "<", "<=", ">", ">=":
+		return 50, true, false
+	case "..", "..=":
+		return 60, true, false
+	case "+", "-":
+		return 70, op == "-", false
+	case "*", "/", "%":
+		return 80, op != "*", false
+	default:
+		return 0, false, false
+	}
+}
+
+func (f *formatter) exprStrPrec(e ast.Expr, parentPrec int, parentOp string, isRight bool) string {
+	if _, isUn := e.(*ast.UnaryExpr); isUn && parentPrec >= 100 {
+		return "(" + f.exprStr(e) + ")"
+	}
+	b, ok := e.(*ast.BinaryExpr)
+	if !ok {
+		return f.exprStr(e)
+	}
+	prec, _, rightAssoc := binPrec(b.Op)
+	left := f.exprStrPrec(b.Left, prec, b.Op, false)
+	right := f.exprStrPrec(b.Right, prec, b.Op, true)
+	s := left + " " + b.Op + " " + right
+	needParen := prec < parentPrec
+	if !needParen && prec == parentPrec {
+		if isRight {
+			if parentOp == "-" || parentOp == "/" || parentOp == "%" || parentOp == "==" || parentOp == "!=" || parentOp == "<" || parentOp == "<=" || parentOp == ">" || parentOp == ">=" || parentOp == ".." || parentOp == "..=" {
+				needParen = true
+			}
+		} else if rightAssoc {
+			needParen = true
+		}
+	}
+	if needParen {
+		return "(" + s + ")"
+	}
+	return s
 }

@@ -1,6 +1,8 @@
 #include "vela_rt.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +12,9 @@
 
 _Thread_local VelaEvFrame *vela_ev_top = NULL;
 
+#ifdef VELA_TRACK_ALLOCS
 static int64_t vela_live_count = 0;
+#endif
 static int vela_g_argc = 0;
 static char **vela_g_argv = NULL;
 
@@ -36,13 +40,53 @@ static void obj_init(VelaObj *o, uint8_t kind) {
     o->rc = 1;
     o->kind = kind;
     o->shared = 0;
+#ifdef VELA_TRACK_ALLOCS
     __atomic_add_fetch(&vela_live_count, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+static uint64_t vela_rng_seed_seq = 0;
+static _Thread_local uint64_t vela_rng_state = 0;
+
+static uint64_t vela_splitmix64(uint64_t *x) {
+    uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static uint64_t vela_next_u64(void) {
+    if (vela_rng_state == 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t seq = __atomic_add_fetch(&vela_rng_seed_seq, 1, __ATOMIC_RELAXED);
+        uint64_t seed = (uint64_t)ts.tv_sec * 1000000007ULL ^ (uint64_t)ts.tv_nsec ^
+                        ((uint64_t)(uintptr_t)&ts) ^ (seq * 0x9e3779b97f4a7c15ULL);
+        vela_rng_state = vela_splitmix64(&seed);
+        if (vela_rng_state == 0) vela_rng_state = 0x2545f4914f6cdd1dULL;
+    }
+    uint64_t x = vela_rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    vela_rng_state = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+static int64_t vela_rand_int(int64_t bound) {
+    if (bound <= 0) return 0;
+    uint64_t ubound = (uint64_t)bound;
+    uint64_t threshold = (0ULL - ubound) % ubound;
+    uint64_t r;
+    do {
+        r = vela_next_u64();
+    } while (r < threshold);
+    return (int64_t)(r % ubound);
 }
 
 void vela_rt_init(int argc, char **argv) {
     vela_g_argc = argc;
     vela_g_argv = argv;
-    srand((unsigned int)time(NULL));
 }
 
 void vela_rt_shutdown(void) {
@@ -50,22 +94,30 @@ void vela_rt_shutdown(void) {
 }
 
 int64_t vela_rt_live_allocs(void) {
+#ifdef VELA_TRACK_ALLOCS
     return __atomic_load_n(&vela_live_count, __ATOMIC_RELAXED);
+#else
+    return 0;
+#endif
 }
 
 VelaVal vela_retain(VelaVal v) {
     if (v.kind >= VELA_STR && v.as.obj) {
-        if (v.as.obj->shared) {
-            __atomic_add_fetch(&v.as.obj->rc, 1, __ATOMIC_RELAXED);
+        VelaObj *o = v.as.obj;
+        if (o->rc < 0) return v; /* immortal static literal */
+        if (__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE)) {
+            __atomic_add_fetch(&o->rc, 1, __ATOMIC_RELAXED);
         } else {
-            v.as.obj->rc++;
+            o->rc++;
         }
     }
     return v;
 }
 
 static void vela_free_obj(VelaObj *o) {
+#ifdef VELA_TRACK_ALLOCS
     __atomic_sub_fetch(&vela_live_count, 1, __ATOMIC_RELAXED);
+#endif
     switch (o->kind) {
     case VELA_STR: {
         VelaStr *s = (VelaStr *)o;
@@ -95,6 +147,7 @@ static void vela_free_obj(VelaObj *o) {
     }
     case VELA_BOX: {
         VelaBox *b = (VelaBox *)o;
+        pthread_mutex_destroy(&b->mu);
         vela_release(b->val);
         free(b);
         break;
@@ -122,6 +175,7 @@ static void vela_free_obj(VelaObj *o) {
     }
     case VELA_TASK: {
         VelaTask *t = (VelaTask *)o;
+        pthread_mutex_destroy(&t->join_mu);
         if (t->cl) vela_release((VelaVal){.kind = VELA_CLOSURE, .as.obj = &t->cl->hdr});
         vela_release(t->result);
         free(t);
@@ -130,7 +184,14 @@ static void vela_free_obj(VelaObj *o) {
     case VELA_SCOPE: {
         VelaScope *sc = (VelaScope *)o;
         for (size_t i = 0; i < sc->len; i++) {
-            vela_release((VelaVal){.kind = VELA_TASK, .as.obj = &sc->tasks[i]->hdr});
+            VelaTask *t = sc->tasks[i];
+            pthread_mutex_lock(&t->join_mu);
+            if (!t->joined) {
+                pthread_join(t->tid, NULL);
+                t->joined = true;
+            }
+            pthread_mutex_unlock(&t->join_mu);
+            vela_release((VelaVal){.kind = VELA_TASK, .as.obj = &t->hdr});
         }
         free(sc->tasks);
         free(sc);
@@ -156,8 +217,9 @@ static void vela_free_obj(VelaObj *o) {
 void vela_release(VelaVal v) {
     if (v.kind < VELA_STR || !v.as.obj) return;
     VelaObj *o = v.as.obj;
+    if (o->rc < 0) return; /* immortal static literal */
     int64_t next;
-    if (o->shared) {
+    if (__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE)) {
         next = __atomic_sub_fetch(&o->rc, 1, __ATOMIC_ACQ_REL);
     } else {
         next = --o->rc;
@@ -170,8 +232,9 @@ void vela_release(VelaVal v) {
 void vela_mark_shared(VelaVal v) {
     if (v.kind < VELA_STR || !v.as.obj) return;
     VelaObj *o = v.as.obj;
-    if (o->shared) return;
-    o->shared = 1;
+    if (o->rc < 0) return;
+    uint8_t prev = __atomic_exchange_n(&o->shared, 1, __ATOMIC_RELEASE);
+    if (prev) return;
     switch (o->kind) {
     case VELA_LIST: {
         VelaList *l = (VelaList *)o;
@@ -190,7 +253,10 @@ void vela_mark_shared(VelaVal v) {
     }
     case VELA_BOX: {
         VelaBox *b = (VelaBox *)o;
-        vela_mark_shared(b->val);
+        pthread_mutex_lock(&b->mu);
+        VelaVal inner = b->val;
+        vela_mark_shared(inner);
+        pthread_mutex_unlock(&b->mu);
         break;
     }
     case VELA_CTOR: {
@@ -214,13 +280,36 @@ void vela_mark_shared(VelaVal v) {
 }
 
 static bool is_unique(VelaObj *o) {
-    return o && !o->shared && o->rc == 1;
+    return o && !__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE) && o->rc == 1;
 }
 
 static size_t next_pow2(size_t n) {
     size_t p = 16;
     while (p < n) p *= 2;
     return p;
+}
+
+static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    while (len >= 8) {
+        uint64_t w;
+        memcpy(&w, p, 8);
+        h ^= w;
+        h *= 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 32;
+        p += 8;
+        len -= 8;
+    }
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_cstr(const char *s) {
+    if (!s) return 14695981039346656037ULL;
+    return fnv1a_bytes(14695981039346656037ULL, s, strlen(s));
 }
 
 /* --- Constructors --- */
@@ -278,33 +367,48 @@ VelaVal vela_map_new(size_t cap) {
 VelaVal vela_box_new(VelaVal initial) {
     VelaBox *b = (VelaBox *)xmalloc(sizeof(VelaBox));
     obj_init(&b->hdr, VELA_BOX);
+    pthread_mutex_init(&b->mu, NULL);
     b->val = vela_retain(initial);
     return (VelaVal){.kind = VELA_BOX, .as.obj = &b->hdr};
 }
 
 VelaVal vela_box_get(VelaVal box) {
     VelaBox *b = (VelaBox *)box.as.obj;
-    return vela_retain(b->val);
+    pthread_mutex_lock(&b->mu);
+    VelaVal r = vela_retain(b->val);
+    pthread_mutex_unlock(&b->mu);
+    return r;
 }
 
 void vela_box_set(VelaVal box, VelaVal val) {
     VelaBox *b = (VelaBox *)box.as.obj;
     VelaVal nv = vela_retain(val);
-    vela_release(b->val);
+    pthread_mutex_lock(&b->mu);
+    VelaVal old = b->val;
     b->val = nv;
+    pthread_mutex_unlock(&b->mu);
+    vela_release(old);
 }
 
 VelaVal vela_ctor_new(const char *tag, size_t arity, const char **field_names, const VelaVal *fields) {
     VelaCtor *c = (VelaCtor *)xmalloc(sizeof(VelaCtor));
     obj_init(&c->hdr, VELA_CTOR);
     c->tag = tag;
+    c->tag_hash = fnv1a_cstr(tag);
     c->field_names = field_names;
     c->arity = arity;
+    c->is_distinct = 0;
     c->fields = arity > 0 ? (VelaVal *)xmalloc(arity * sizeof(VelaVal)) : NULL;
     for (size_t i = 0; i < arity; i++) {
         c->fields[i] = vela_retain(fields[i]);
     }
     return (VelaVal){.kind = VELA_CTOR, .as.obj = &c->hdr};
+}
+
+VelaVal vela_distinct_new(const char *tag, const char **field_names, VelaVal val) {
+    VelaVal v = vela_ctor_new(tag, 1, field_names, &val);
+    ((VelaCtor *)v.as.obj)->is_distinct = 1;
+    return v;
 }
 
 VelaVal vela_ctor_spread(const char *tag, VelaVal base, size_t n_updates, const char **names, const VelaVal *vals) {
@@ -325,8 +429,10 @@ VelaVal vela_ctor_spread(const char *tag, VelaVal base, size_t n_updates, const 
     VelaCtor *c = (VelaCtor *)xmalloc(sizeof(VelaCtor));
     obj_init(&c->hdr, VELA_CTOR);
     c->tag = tag;
+    c->tag_hash = fnv1a_cstr(tag);
     c->field_names = bc->field_names;
     c->arity = bc->arity;
+    c->is_distinct = bc->is_distinct;
     c->fields = nf;
     return (VelaVal){.kind = VELA_CTOR, .as.obj = &c->hdr};
 }
@@ -392,20 +498,20 @@ VelaVal vela_mul(VelaVal a, VelaVal b) {
 }
 VelaVal vela_div(VelaVal a, VelaVal b) {
     if (a.kind == VELA_FLOAT) return vela_float(a.as.f / b.as.f);
-    if (b.as.i == 0) vela_panic("division by zero");
-    return vela_int(a.as.i / b.as.i);
+    return vela_int(vela_i64_div(a.as.i, b.as.i));
 }
 VelaVal vela_mod(VelaVal a, VelaVal b) {
-    if (b.as.i == 0) vela_panic("modulo by zero");
-    return vela_int(a.as.i % b.as.i);
+    return vela_int(vela_i64_mod(a.as.i, b.as.i));
 }
 VelaVal vela_neg(VelaVal a) {
     if (a.kind == VELA_FLOAT) return vela_float(-a.as.f);
-    return vela_int(-a.as.i);
+    return vela_int(vela_i64_neg(a.as.i));
 }
 VelaVal vela_not(VelaVal a) {
     return vela_bool(!a.as.b);
 }
+
+static int64_t map_find_entry(const VelaMap *m, VelaVal key, uint64_t h);
 
 bool vela_eq(VelaVal a, VelaVal b) {
     if (a.kind != b.kind) return false;
@@ -442,15 +548,8 @@ bool vela_eq(VelaVal a, VelaVal b) {
         if (ma->len != mb->len) return false;
         for (size_t i = 0; i < ma->entry_len; i++) {
             if (!ma->entries[i].alive) continue;
-            VelaVal got = vela_map_get(b, ma->entries[i].key);
-            bool eq = false;
-            if (vela_match_tag(got, "Option.Some")) {
-                VelaVal gv = vela_extract(got, 0);
-                eq = vela_eq(gv, ma->entries[i].val);
-                vela_release(gv);
-            }
-            vela_release(got);
-            if (!eq) return false;
+            int64_t idx = map_find_entry(mb, ma->entries[i].key, ma->entries[i].hash);
+            if (idx < 0 || !vela_eq(mb->entries[idx].val, ma->entries[i].val)) return false;
         }
         return true;
     }
@@ -459,13 +558,89 @@ bool vela_eq(VelaVal a, VelaVal b) {
     }
 }
 
+static size_t utf8_encode_one(uint32_t cp, char out[4]) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+    if (cp <= 0x7F) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp <= 0x7FF) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp <= 0xFFFF) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+static uint32_t utf8_decode_one(const char *s, size_t len, size_t *consumed) {
+    if (len == 0) {
+        *consumed = 0;
+        return 0;
+    }
+    unsigned char b0 = (unsigned char)s[0];
+    if (b0 < 0x80) {
+        *consumed = 1;
+        return b0;
+    }
+    if ((b0 & 0xE0) == 0xC0 && len >= 2) {
+        unsigned char b1 = (unsigned char)s[1];
+        if ((b1 & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(b1 & 0x3F);
+            if (cp >= 0x80) { *consumed = 2; return cp; }
+        }
+    } else if ((b0 & 0xF0) == 0xE0 && len >= 3) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (uint32_t)(b2 & 0x3F);
+            if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) { *consumed = 3; return cp; }
+        }
+    } else if ((b0 & 0xF8) == 0xF0 && len >= 4) {
+        unsigned char b1 = (unsigned char)s[1];
+        unsigned char b2 = (unsigned char)s[2];
+        unsigned char b3 = (unsigned char)s[3];
+        if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) |
+                          ((uint32_t)(b2 & 0x3F) << 6) | (uint32_t)(b3 & 0x3F);
+            if (cp >= 0x10000 && cp <= 0x10FFFF) { *consumed = 4; return cp; }
+        }
+    }
+    *consumed = 1;
+    return 0xFFFD;
+}
+
+static const char *mem_find(const char *hay, size_t hay_len, const char *needle, size_t needle_len) {
+    if (needle_len == 0) return hay;
+    if (needle_len > hay_len) return NULL;
+    size_t limit = hay_len - needle_len;
+    unsigned char first = (unsigned char)needle[0];
+    for (size_t i = 0; i <= limit; i++) {
+        if ((unsigned char)hay[i] == first && memcmp(hay + i, needle, needle_len) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
 int vela_cmp(VelaVal a, VelaVal b) {
     if (a.kind == VELA_INT) return (a.as.i > b.as.i) - (a.as.i < b.as.i);
     if (a.kind == VELA_FLOAT) return (a.as.f > b.as.f) - (a.as.f < b.as.f);
     if (a.kind == VELA_STR) {
         VelaStr *sa = (VelaStr *)a.as.obj, *sb = (VelaStr *)b.as.obj;
-        int r = strcmp(sa->data, sb->data);
-        return (r > 0) - (r < 0);
+        size_t minlen = sa->len < sb->len ? sa->len : sb->len;
+        int r = minlen > 0 ? memcmp(sa->data, sb->data, minlen) : 0;
+        if (r != 0) return (r > 0) - (r < 0);
+        return (sa->len > sb->len) - (sa->len < sb->len);
     }
     if (a.kind == VELA_CHAR) return (a.as.ch > b.as.ch) - (a.as.ch < b.as.ch);
     return 0;
@@ -497,22 +672,47 @@ static void fmt_val(StrBuf *sb, VelaVal v, bool debug) {
     switch (v.kind) {
     case VELA_UNIT: sb_cstr(sb, "()"); break;
     case VELA_INT: snprintf(tmp, sizeof(tmp), "%lld", (long long)v.as.i); sb_cstr(sb, tmp); break;
-    case VELA_FLOAT: snprintf(tmp, sizeof(tmp), "%g", v.as.f); sb_cstr(sb, tmp); break;
+    case VELA_FLOAT: snprintf(tmp, sizeof(tmp), "%.15g", v.as.f); sb_cstr(sb, tmp); break;
     case VELA_BOOL: sb_cstr(sb, v.as.b ? "true" : "false"); break;
-    case VELA_CHAR:
-        if (debug) { snprintf(tmp, sizeof(tmp), "'%c'", (char)v.as.ch); sb_cstr(sb, tmp); }
-        else { char c = (char)v.as.ch; sb_append(sb, &c, 1); }
+    case VELA_CHAR: {
+        char utf8[4];
+        size_t n = utf8_encode_one(v.as.ch, utf8);
+        if (debug) {
+            sb_cstr(sb, "'");
+            if (v.as.ch == '\'' || v.as.ch == '\\') { sb_cstr(sb, "\\"); sb_append(sb, utf8, 1); }
+            else if (v.as.ch == '\n') sb_cstr(sb, "\\n");
+            else if (v.as.ch == '\t') sb_cstr(sb, "\\t");
+            else if (v.as.ch == '\r') sb_cstr(sb, "\\r");
+            else if (v.as.ch == '\0') sb_cstr(sb, "\\0");
+            else if (v.as.ch < 0x20 || v.as.ch == 0x7F) {
+                snprintf(tmp, sizeof(tmp), "\\x%02x", (unsigned)v.as.ch);
+                sb_cstr(sb, tmp);
+            } else {
+                sb_append(sb, utf8, n);
+            }
+            sb_cstr(sb, "'");
+        } else {
+            sb_append(sb, utf8, n);
+        }
         break;
+    }
     case VELA_STR: {
         VelaStr *s = (VelaStr *)v.as.obj;
         if (debug) {
             sb_cstr(sb, "\"");
             for (size_t i = 0; i < s->len; i++) {
-                char ch = s->data[i];
-                if (ch == '"' || ch == '\\') { sb_cstr(sb, "\\"); sb_append(sb, &ch, 1); }
+                unsigned char ch = (unsigned char)s->data[i];
+                if (ch == '"' || ch == '\\') { sb_cstr(sb, "\\"); sb_append(sb, &s->data[i], 1); }
                 else if (ch == '\n') sb_cstr(sb, "\\n");
                 else if (ch == '\t') sb_cstr(sb, "\\t");
-                else sb_append(sb, &ch, 1);
+                else if (ch == '\r') sb_cstr(sb, "\\r");
+                else if (ch == '\0') sb_cstr(sb, "\\0");
+                else if (ch < 0x20) {
+                    snprintf(tmp, sizeof(tmp), "\\x%02x", (unsigned)ch);
+                    sb_cstr(sb, tmp);
+                } else {
+                    sb_append(sb, &s->data[i], 1);
+                }
             }
             sb_cstr(sb, "\"");
         } else {
@@ -543,7 +743,7 @@ static void fmt_val(StrBuf *sb, VelaVal v, bool debug) {
     case VELA_CTOR: {
         VelaCtor *c = (VelaCtor *)v.as.obj;
         if (c->arity == 0) { sb_cstr(sb, c->tag); break; }
-        if (c->arity == 1 && !strchr(c->tag, '.')) { fmt_val(sb, c->fields[0], debug); break; }
+        if (c->arity == 1 && c->is_distinct) { fmt_val(sb, c->fields[0], debug); break; }
         sb_cstr(sb, c->tag);
         sb_cstr(sb, "(");
         for (size_t i = 0; i < c->arity; i++) {
@@ -589,45 +789,63 @@ VelaVal vela_debug(VelaVal v) {
     return out;
 }
 
-/* Perceus-style FBIP string concat: mutates buffer in place if a is uniquely owned! */
-VelaVal vela_concat(VelaVal a, VelaVal b) {
-    VelaVal sa = a.kind == VELA_STR ? vela_retain(a) : vela_to_string(a);
+VelaVal vela_concat_own(VelaVal a, VelaVal b) {
     VelaVal sb = b.kind == VELA_STR ? vela_retain(b) : vela_to_string(b);
-    VelaStr *xa = (VelaStr *)sa.as.obj;
     VelaStr *xb = (VelaStr *)sb.as.obj;
-    size_t total = xa->len + xb->len;
-    if (is_unique(sa.as.obj)) {
+    if (a.kind == VELA_STR && is_unique(a.as.obj)) {
+        VelaStr *xa = (VelaStr *)a.as.obj;
+        size_t total = xa->len + xb->len;
         if (total + 1 > xa->cap) {
-            size_t ncap = xa->cap * 2;
+            size_t ncap = xa->cap ? xa->cap * 2 : 16;
             if (ncap < total + 1) ncap = total + 1;
             xa->data = (char *)xrealloc(xa->data, ncap);
             xa->cap = ncap;
         }
-        memcpy(xa->data + xa->len, xb->data, xb->len);
+        if (xb->len > 0) memcpy(xa->data + xa->len, xb->data, xb->len);
         xa->len = total;
         xa->data[total] = '\0';
         vela_release(sb);
-        return sa;
+        return a;
     }
+    VelaVal out = vela_concat(a, sb);
+    vela_release(sb);
+    vela_release(a);
+    return out;
+}
+
+VelaVal vela_concat(VelaVal a, VelaVal b) {
+    VelaVal sa = a.kind == VELA_STR ? a : vela_to_string(a);
+    bool own_sa = a.kind != VELA_STR;
+    VelaVal sb = b.kind == VELA_STR ? b : vela_to_string(b);
+    bool own_sb = b.kind != VELA_STR;
+    VelaStr *xa = (VelaStr *)sa.as.obj;
+    VelaStr *xb = (VelaStr *)sb.as.obj;
+    size_t total = xa->len + xb->len;
     VelaStr *out = (VelaStr *)xmalloc(sizeof(VelaStr));
     obj_init(&out->hdr, VELA_STR);
     out->len = total;
     out->cap = total + 1;
     out->data = (char *)xmalloc(out->cap);
-    memcpy(out->data, xa->data, xa->len);
-    memcpy(out->data + xa->len, xb->data, xb->len);
+    if (xa->len > 0) memcpy(out->data, xa->data, xa->len);
+    if (xb->len > 0) memcpy(out->data + xa->len, xb->data, xb->len);
     out->data[total] = '\0';
-    vela_release(sa);
-    vela_release(sb);
+    if (own_sa) vela_release(sa);
+    if (own_sb) vela_release(sb);
     return (VelaVal){.kind = VELA_STR, .as.obj = &out->hdr};
 }
 
 VelaVal vela_range(int64_t a, int64_t b, bool inclusive) {
-    if (inclusive) b++;
-    size_t n = b > a ? (size_t)(b - a) : 0;
+    if (inclusive && a > b) return vela_list_new(0);
+    if (!inclusive && a >= b) return vela_list_new(0);
+    uint64_t diff = (uint64_t)b - (uint64_t)a;
+    size_t n = (size_t)(inclusive ? diff + 1 : diff);
     VelaVal lv = vela_list_new(n);
     VelaList *l = (VelaList *)lv.as.obj;
-    for (int64_t i = a; i < b; i++) l->items[l->len++] = vela_int(i);
+    int64_t i = a;
+    for (size_t k = 0; k < n; k++) {
+        l->items[l->len++] = vela_int(i);
+        if (k + 1 < n) i++;
+    }
     return lv;
 }
 
@@ -642,7 +860,8 @@ VelaVal vela_list_push(VelaVal list, VelaVal elem) {
         src->items[src->len++] = vela_retain(elem);
         return vela_retain(list);
     }
-    VelaVal nl = vela_list_new(src->len + 1 < 4 ? 4 : src->len + 1);
+    size_t ncap = src->len < 4 ? 8 : src->len * 2;
+    VelaVal nl = vela_list_new(ncap);
     VelaList *dst = (VelaList *)nl.as.obj;
     for (size_t i = 0; i < src->len; i++) dst->items[i] = vela_retain(src->items[i]);
     dst->items[src->len] = vela_retain(elem);
@@ -661,6 +880,24 @@ VelaVal vela_list_get_opt(VelaVal list, int64_t idx) {
     VelaList *l = (VelaList *)list.as.obj;
     if (idx < 0 || (size_t)idx >= l->len) return vela_ctor_new("Option.None", 0, NULL, NULL);
     return vela_ctor_new("Option.Some", 1, NULL, &l->items[idx]);
+}
+
+VelaVal vela_list_concat_own(VelaVal a, VelaVal b) {
+    VelaList *la = (VelaList *)a.as.obj, *lb = (VelaList *)b.as.obj;
+    if (is_unique(a.as.obj)) {
+        size_t need = la->len + lb->len;
+        if (need > la->cap) {
+            size_t ncap = la->cap ? la->cap * 2 : 4;
+            while (ncap < need) ncap *= 2;
+            la->items = (VelaVal *)xrealloc(la->items, ncap * sizeof(VelaVal));
+            la->cap = ncap;
+        }
+        for (size_t i = 0; i < lb->len; i++) la->items[la->len++] = vela_retain(lb->items[i]);
+        return a;
+    }
+    VelaVal out = vela_list_concat(a, b);
+    vela_release(a);
+    return out;
 }
 
 VelaVal vela_list_concat(VelaVal a, VelaVal b) {
@@ -754,16 +991,7 @@ VelaVal vela_list_sum(VelaVal list) {
     return vela_int(total);
 }
 
-/* --- Map Operations (O(1) open-addressed FNV-1a hash table + insertion order + FBIP reuse!) --- */
-static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t len) {
-    const unsigned char *p = (const unsigned char *)data;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
+/* --- Map Operations (O(1) open-addressed hash table + insertion order + FBIP reuse!) --- */
 static uint64_t vela_hash(VelaVal v) {
     uint64_t h = 14695981039346656037ULL;
     uint8_t k = (uint8_t)v.kind;
@@ -786,7 +1014,7 @@ static uint64_t vela_hash(VelaVal v) {
     }
     case VELA_CTOR: {
         VelaCtor *c = (VelaCtor *)v.as.obj;
-        h = fnv1a_bytes(h, c->tag, strlen(c->tag));
+        h = fnv1a_bytes(h, &c->tag_hash, sizeof(c->tag_hash));
         for (size_t i = 0; i < c->arity; i++) {
             uint64_t fh = vela_hash(c->fields[i]);
             h = fnv1a_bytes(h, &fh, sizeof(fh));
@@ -821,10 +1049,17 @@ static void map_rehash(VelaMap *m, size_t new_bcap) {
         fprintf(stderr, "vela runtime: out of memory\n");
         abort();
     }
+    /* Compact dead entries so insert/remove churn cannot grow entries[] forever. */
+    size_t write = 0;
+    for (size_t i = 0; i < m->entry_len; i++) {
+        if (!m->entries[i].alive) continue;
+        if (write != i) m->entries[write] = m->entries[i];
+        write++;
+    }
+    m->entry_len = write;
     size_t mask = new_bcap - 1;
     size_t used = 0;
     for (size_t i = 0; i < m->entry_len; i++) {
-        if (!m->entries[i].alive) continue;
         size_t pos = (size_t)(m->entries[i].hash & mask);
         while (nb[pos] != 0) pos = (pos + 1) & mask;
         nb[pos] = (int64_t)(i + 1);
@@ -861,12 +1096,20 @@ static void map_put_inplace(VelaMap *m, VelaVal key, VelaVal val, uint64_t h) {
         m->entries[existing].val = vela_retain(val);
         return;
     }
-    if (m->entry_len == m->cap) {
-        m->cap = m->cap ? m->cap * 2 : 8;
-        m->entries = (VelaMapEntry *)xrealloc(m->entries, m->cap * sizeof(VelaMapEntry));
-    }
     if ((m->bucket_used + 1) * 10 >= m->bucket_cap * 6) {
-        map_rehash(m, m->bucket_cap * 2);
+        if (m->len * 10 < m->bucket_cap * 3) {
+            map_rehash(m, m->bucket_cap);
+        } else {
+            map_rehash(m, m->bucket_cap * 2);
+        }
+    }
+    if (m->entry_len == m->cap) {
+        if (m->len * 2 < m->cap) {
+            map_rehash(m, m->bucket_cap);
+        } else {
+            m->cap = m->cap ? m->cap * 2 : 8;
+            m->entries = (VelaMapEntry *)xrealloc(m->entries, m->cap * sizeof(VelaMapEntry));
+        }
     }
     size_t idx = m->entry_len++;
     m->entries[idx].key = vela_retain(key);
@@ -971,6 +1214,11 @@ VelaVal vela_str_char_at(VelaVal s, int64_t idx) {
     if (idx < 0 || (size_t)idx >= o->len) return vela_str_lit("");
     return vela_str_from(o->data + idx, 1);
 }
+VelaVal vela_str_byte_at(VelaVal s, int64_t idx) {
+    VelaStr *o = (VelaStr *)s.as.obj;
+    if (idx < 0 || (size_t)idx >= o->len) return vela_int(-1);
+    return vela_int((unsigned char)o->data[idx]);
+}
 VelaVal vela_str_slice(VelaVal s, int64_t a, int64_t b) {
     VelaStr *o = (VelaStr *)s.as.obj;
     if (a < 0) a = 0;
@@ -980,14 +1228,14 @@ VelaVal vela_str_slice(VelaVal s, int64_t a, int64_t b) {
 }
 VelaVal vela_str_split(VelaVal s, VelaVal sep) {
     VelaStr *o = (VelaStr *)s.as.obj, *sp = (VelaStr *)sep.as.obj;
-    VelaVal out = vela_list_new(8);
     if (sp->len == 0) {
         return vela_str_chars(s);
     }
+    VelaVal out = vela_list_new(8);
     const char *p = o->data;
     const char *end = o->data + o->len;
     while (p <= end) {
-        const char *hit = strstr(p, sp->data);
+        const char *hit = mem_find(p, (size_t)(end - p), sp->data, sp->len);
         if (!hit) {
             VelaVal part = vela_str_from(p, (size_t)(end - p));
             VelaVal nout = vela_list_push(out, part);
@@ -1036,16 +1284,17 @@ VelaVal vela_str_ends_with(VelaVal s, VelaVal p) {
 }
 VelaVal vela_str_contains(VelaVal s, VelaVal sub) {
     VelaStr *a = (VelaStr *)s.as.obj, *b = (VelaStr *)sub.as.obj;
-    return vela_bool(strstr(a->data, b->data) != NULL);
+    return vela_bool(mem_find(a->data, a->len, b->data, b->len) != NULL);
 }
 VelaVal vela_str_replace(VelaVal s, VelaVal old_s, VelaVal new_s) {
     VelaStr *src = (VelaStr *)s.as.obj, *o = (VelaStr *)old_s.as.obj, *n = (VelaStr *)new_s.as.obj;
     if (o->len == 0) return vela_retain(s);
     StrBuf sb = {0};
     const char *p = src->data;
-    while (1) {
-        const char *hit = strstr(p, o->data);
-        if (!hit) { sb_cstr(&sb, p); break; }
+    const char *end = src->data + src->len;
+    while (p <= end) {
+        const char *hit = mem_find(p, (size_t)(end - p), o->data, o->len);
+        if (!hit) { sb_append(&sb, p, (size_t)(end - p)); break; }
         sb_append(&sb, p, (size_t)(hit - p));
         sb_append(&sb, n->data, n->len);
         p = hit + o->len;
@@ -1058,7 +1307,14 @@ VelaVal vela_str_chars(VelaVal s) {
     VelaStr *o = (VelaStr *)s.as.obj;
     VelaVal out = vela_list_new(o->len);
     VelaList *l = (VelaList *)out.as.obj;
-    for (size_t i = 0; i < o->len; i++) l->items[l->len++] = vela_str_from(o->data + i, 1);
+    size_t i = 0;
+    while (i < o->len) {
+        size_t consumed = 0;
+        (void)utf8_decode_one(o->data + i, o->len - i, &consumed);
+        if (consumed == 0) break;
+        l->items[l->len++] = vela_str_from(o->data + i, consumed);
+        i += consumed;
+    }
     return out;
 }
 
@@ -1130,11 +1386,24 @@ bool vela_match_tag(VelaVal obj, const char *tag) {
     return strcmp(csuf, tsuf) == 0;
 }
 
+static const char *skip_ascii_ws(const char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    return s;
+}
+
 VelaVal vela_parse_int(VelaVal s) {
-    char *end = NULL;
     VelaStr *o = (VelaStr *)s.as.obj;
-    long long v = strtoll(o->data, &end, 10);
-    if (end == o->data) {
+    const char *start = skip_ascii_ws(o->data);
+    if (*start == '\0' || strlen(o->data) != o->len) {
+        VelaVal err = vela_str_lit("invalid integer");
+        VelaVal r = vela_ctor_new("Result.Err", 1, NULL, &err);
+        vela_release(err);
+        return r;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long v = strtoll(start, &end, 10);
+    if (end == start || errno == ERANGE || *skip_ascii_ws(end) != '\0') {
         VelaVal err = vela_str_lit("invalid integer");
         VelaVal r = vela_ctor_new("Result.Err", 1, NULL, &err);
         vela_release(err);
@@ -1144,10 +1413,18 @@ VelaVal vela_parse_int(VelaVal s) {
 }
 
 VelaVal vela_parse_float(VelaVal s) {
-    char *end = NULL;
     VelaStr *o = (VelaStr *)s.as.obj;
-    double v = strtod(o->data, &end);
-    if (end == o->data) {
+    const char *start = skip_ascii_ws(o->data);
+    if (*start == '\0' || strlen(o->data) != o->len) {
+        VelaVal err = vela_str_lit("invalid float");
+        VelaVal r = vela_ctor_new("Result.Err", 1, NULL, &err);
+        vela_release(err);
+        return r;
+    }
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(start, &end);
+    if (end == start || errno == ERANGE || *skip_ascii_ws(end) != '\0') {
         VelaVal err = vela_str_lit("invalid float");
         VelaVal r = vela_ctor_new("Result.Err", 1, NULL, &err);
         vela_release(err);
@@ -1158,12 +1435,17 @@ VelaVal vela_parse_float(VelaVal s) {
 
 VelaVal vela_char_code(VelaVal s) {
     VelaStr *o = (VelaStr *)s.as.obj;
-    return vela_int(o->len > 0 ? (unsigned char)o->data[0] : 0);
+    if (o->len == 0) return vela_int(0);
+    size_t consumed = 0;
+    return vela_int((int64_t)utf8_decode_one(o->data, o->len, &consumed));
 }
 
 VelaVal vela_from_char_code(VelaVal code) {
-    char ch = (char)code.as.i;
-    return vela_str_from(&ch, 1);
+    char utf8[4];
+    int64_t cp = code.as.i;
+    uint32_t ucp = (cp < 0 || cp > 0x10FFFF) ? 0xFFFDu : (uint32_t)cp;
+    size_t n = utf8_encode_one(ucp, utf8);
+    return vela_str_from(utf8, n);
 }
 
 VelaVal vela_print(VelaVal v) {
@@ -1186,13 +1468,21 @@ VelaVal vela_call(VelaVal fn, VelaVal *args, int argc) {
     return cl->fn(cl, args, argc);
 }
 
+static VelaVal vela_perform_ambient(const char *op_name, VelaVal *args, int argc);
+
 /* --- Effects (evidence-passing tail-resumptive + setjmp/longjmp abort + ambient roots) --- */
-VelaVal vela_perform(const char *op_name, VelaVal *args, int argc) {
+VelaVal vela_perform_id(uint32_t op_id, const char *op_name, VelaVal *args, int argc) {
     for (VelaEvFrame *f = vela_ev_top; f != NULL; f = f->prev) {
         for (int i = 0; i < f->num_ops; i++) {
-            if (strcmp(f->op_names[i], op_name) == 0) {
+            bool hit = (op_id != 0 && f->op_ids[i] != 0)
+                ? (f->op_ids[i] == op_id)
+                : (strcmp(f->op_names[i], op_name) == 0);
+            if (hit) {
                 VelaClosure *arm = f->arms[i];
+                VelaEvFrame *saved = vela_ev_top;
+                vela_ev_top = f->prev;
                 VelaVal res = arm->fn(arm, args, argc);
+                vela_ev_top = saved;
                 if (f->is_abort[i]) {
                     f->abort_val = res;
                     longjmp(f->abort_jmp, 1);
@@ -1201,6 +1491,15 @@ VelaVal vela_perform(const char *op_name, VelaVal *args, int argc) {
             }
         }
     }
+    return vela_perform_ambient(op_name, args, argc);
+}
+
+VelaVal vela_perform(const char *op_name, VelaVal *args, int argc) {
+    return vela_perform_id(0, op_name, args, argc);
+}
+
+static VelaVal vela_perform_ambient(const char *op_name, VelaVal *args, int argc) {
+    (void)argc;
     /* Ambient root handlers */
     if (strcmp(op_name, "IO.print") == 0) return vela_print(args[0]);
     if (strcmp(op_name, "IO.println") == 0) return vela_println(args[0]);
@@ -1220,15 +1519,23 @@ VelaVal vela_perform(const char *op_name, VelaVal *args, int argc) {
             vela_release(e);
             return r;
         }
-        fseek(fp, 0, SEEK_END);
-        long sz = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        char *buf = (char *)xmalloc((size_t)sz + 1);
-        size_t got = fread(buf, 1, (size_t)sz, fp);
+        StrBuf sb = {0};
+        char chunk[4096];
+        size_t nread;
+        while ((nread = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+            sb_append(&sb, chunk, nread);
+        }
+        int had_err = ferror(fp);
         fclose(fp);
-        buf[got] = '\0';
-        VelaVal s = vela_str_from(buf, got);
-        free(buf);
+        if (had_err) {
+            free(sb.buf);
+            VelaVal e = vela_str_lit("error reading file");
+            VelaVal r = vela_ctor_new("Result.Err", 1, NULL, &e);
+            vela_release(e);
+            return r;
+        }
+        VelaVal s = vela_str_from(sb.buf ? sb.buf : "", sb.len);
+        free(sb.buf);
         VelaVal r = vela_ctor_new("Result.Ok", 1, NULL, &s);
         vela_release(s);
         return r;
@@ -1243,8 +1550,14 @@ VelaVal vela_perform(const char *op_name, VelaVal *args, int argc) {
             vela_release(e);
             return r;
         }
-        fwrite(data->data, 1, data->len, fp);
-        fclose(fp);
+        size_t written = data->len > 0 ? fwrite(data->data, 1, data->len, fp) : 0;
+        int werr = (written != data->len) || ferror(fp);
+        if (fclose(fp) != 0 || werr) {
+            VelaVal e = vela_str_lit("error writing file");
+            VelaVal r = vela_ctor_new("Result.Err", 1, NULL, &e);
+            vela_release(e);
+            return r;
+        }
         VelaVal u = vela_unit();
         return vela_ctor_new("Result.Ok", 1, NULL, &u);
     }
@@ -1259,13 +1572,13 @@ VelaVal vela_perform(const char *op_name, VelaVal *args, int argc) {
     }
     if (strcmp(op_name, "Clock.sleep_ms") == 0) {
         int64_t ms = args[0].as.i;
+        if (ms <= 0) return vela_unit();
         struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
         nanosleep(&ts, NULL);
         return vela_unit();
     }
     if (strcmp(op_name, "Rand.int") == 0) {
-        if (args[0].as.i <= 0) return vela_int(0);
-        return vela_int((int64_t)(rand() % args[0].as.i));
+        return vela_int(vela_rand_int(args[0].as.i));
     }
     if (strcmp(op_name, "Env.get") == 0) {
         const char *val = getenv(((VelaStr *)args[0].as.obj)->data);
@@ -1306,11 +1619,21 @@ VelaVal vela_scope_spawn(VelaVal scope, VelaVal closure) {
     VelaScope *sc = (VelaScope *)scope.as.obj;
     VelaTask *t = (VelaTask *)xmalloc(sizeof(VelaTask));
     obj_init(&t->hdr, VELA_TASK);
-    t->hdr.shared = 1;
+    __atomic_store_n(&t->hdr.shared, 1, __ATOMIC_RELEASE);
     t->cl = (VelaClosure *)vela_retain(closure).as.obj;
     t->result = vela_unit();
     t->joined = false;
-    pthread_create(&t->tid, NULL, task_trampoline, t);
+    pthread_mutex_init(&t->join_mu, NULL);
+    int rc = pthread_create(&t->tid, NULL, task_trampoline, t);
+    if (rc != 0) {
+        pthread_mutex_destroy(&t->join_mu);
+        vela_release((VelaVal){.kind = VELA_CLOSURE, .as.obj = &t->cl->hdr});
+        free(t);
+#ifdef VELA_TRACK_ALLOCS
+        __atomic_sub_fetch(&vela_live_count, 1, __ATOMIC_RELAXED);
+#endif
+        vela_panic("failed to spawn thread");
+    }
     if (sc->len == sc->cap) {
         sc->cap *= 2;
         sc->tasks = (VelaTask **)xrealloc(sc->tasks, sc->cap * sizeof(VelaTask *));
@@ -1321,20 +1644,26 @@ VelaVal vela_scope_spawn(VelaVal scope, VelaVal closure) {
 
 VelaVal vela_task_join(VelaVal task) {
     VelaTask *t = (VelaTask *)task.as.obj;
+    pthread_mutex_lock(&t->join_mu);
     if (!t->joined) {
         pthread_join(t->tid, NULL);
         t->joined = true;
     }
-    return vela_retain(t->result);
+    VelaVal out = vela_retain(t->result);
+    pthread_mutex_unlock(&t->join_mu);
+    return out;
 }
 
 void vela_scope_wait(VelaVal scope) {
     VelaScope *sc = (VelaScope *)scope.as.obj;
     for (size_t i = 0; i < sc->len; i++) {
-        if (!sc->tasks[i]->joined) {
-            pthread_join(sc->tasks[i]->tid, NULL);
-            sc->tasks[i]->joined = true;
+        VelaTask *t = sc->tasks[i];
+        pthread_mutex_lock(&t->join_mu);
+        if (!t->joined) {
+            pthread_join(t->tid, NULL);
+            t->joined = true;
         }
+        pthread_mutex_unlock(&t->join_mu);
     }
     vela_release(scope);
 }
@@ -1342,7 +1671,7 @@ void vela_scope_wait(VelaVal scope) {
 VelaVal vela_chan_new(size_t cap) {
     VelaChan *ch = (VelaChan *)xmalloc(sizeof(VelaChan));
     obj_init(&ch->hdr, VELA_CHAN);
-    ch->hdr.shared = 1;
+    __atomic_store_n(&ch->hdr.shared, 1, __ATOMIC_RELEASE);
     ch->cap = cap > 0 ? cap : 64;
     ch->buf = (VelaVal *)xmalloc(ch->cap * sizeof(VelaVal));
     ch->head = ch->tail = ch->count = 0;
@@ -1358,12 +1687,14 @@ VelaVal vela_chan_send(VelaVal cv, VelaVal val) {
     VelaChan *ch = (VelaChan *)cv.as.obj;
     pthread_mutex_lock(&ch->mu);
     while (ch->count == ch->cap && !ch->closed) pthread_cond_wait(&ch->not_full, &ch->mu);
-    if (!ch->closed) {
-        ch->buf[ch->tail] = vela_retain(val);
-        ch->tail = (ch->tail + 1) % ch->cap;
-        ch->count++;
-        pthread_cond_signal(&ch->not_empty);
+    if (ch->closed) {
+        pthread_mutex_unlock(&ch->mu);
+        vela_panic("send on closed channel");
     }
+    ch->buf[ch->tail] = vela_retain(val);
+    ch->tail = (ch->tail + 1) % ch->cap;
+    ch->count++;
+    pthread_cond_signal(&ch->not_empty);
     pthread_mutex_unlock(&ch->mu);
     return vela_unit();
 }
@@ -1374,14 +1705,16 @@ VelaVal vela_chan_recv(VelaVal cv) {
     while (ch->count == 0 && !ch->closed) pthread_cond_wait(&ch->not_empty, &ch->mu);
     if (ch->count == 0) {
         pthread_mutex_unlock(&ch->mu);
-        return vela_unit();
+        return vela_ctor_new("Option.None", 0, NULL, NULL);
     }
     VelaVal out = ch->buf[ch->head];
     ch->head = (ch->head + 1) % ch->cap;
     ch->count--;
     pthread_cond_signal(&ch->not_full);
     pthread_mutex_unlock(&ch->mu);
-    return out;
+    VelaVal r = vela_ctor_new("Option.Some", 1, NULL, &out);
+    vela_release(out);
+    return r;
 }
 
 VelaVal vela_chan_try_recv(VelaVal cv) {

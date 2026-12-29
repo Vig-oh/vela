@@ -124,30 +124,39 @@ type ModEnv struct {
 
 // Binding is a lexical variable/function entry.
 type Binding struct {
-	Name    string
-	Scheme  *types.Scheme
-	Mut     bool
-	IsFn    bool
-	Fn      *FnInfo
-	DefSpan span.Span
-	Doc     string
+	Name        string
+	Scheme      *types.Scheme
+	Mut         bool
+	IsFn        bool
+	CapturesMut bool // true if closure mutates a captured outer variable
+	Fn          *FnInfo
+	DefSpan     span.Span
+	Doc         string
+}
+
+type effUse struct {
+	eff types.Effect
+	op  string // specific operation name if direct perform, "" for whole row merge
+	sp  span.Span
 }
 
 type scope struct {
-	parent    *scope
-	vars      map[string]Binding
-	inLoop    bool
-	inSpawn   bool
-	spawnVars map[string]bool // vars declared inside this spawn closure
-	inFn      bool
-	fnRet     types.Type
-	fnEff     *types.Row
-	fnDecl    *ast.FnDecl
-	effUsed   []types.Effect // concrete effects observed in this fn body
-	inHandler bool
-	resumeTy  *types.Fn
-	inScope   bool
-	tpMap     map[string]*types.Var
+	parent       *scope
+	vars         map[string]Binding
+	inLoop       bool
+	inSpawn      bool
+	spawnVars    map[string]bool // vars declared inside this spawn closure
+	inFn         bool
+	inHandleBody bool
+	fnRet        types.Type
+	fnEff        *types.Row
+	fnDecl       *ast.FnDecl
+	effUsed      []types.Effect // concrete effects observed in this fn body
+	effUses      []effUse       // detailed (effect, op) uses for precise handle discharging
+	inHandler    bool
+	resumeTy     *types.Fn
+	inScope      bool
+	tpMap        map[string]*types.Var
 }
 
 func newScope(parent *scope) *scope {
@@ -288,6 +297,9 @@ func (c *Checker) builtinMethodScheme(recv types.Type, method string) (*types.Sc
 
 	switch con.Name {
 	case "List":
+		if len(con.Args) < 1 {
+			return nil, false
+		}
 		elem := con.Args[0]
 		b := tv("b")
 		e := rv("e")
@@ -322,6 +334,9 @@ func (c *Checker) builtinMethodScheme(recv types.Type, method string) (*types.Sc
 			return types.Mono(&types.Fn{Params: []types.Type{recv, elem}, Ret: types.Bool, Effects: types.PureRow()}), true
 		}
 	case "Map":
+		if len(con.Args) < 2 {
+			return nil, false
+		}
 		k, v := con.Args[0], con.Args[1]
 		switch method {
 		case "len":
@@ -349,6 +364,8 @@ func (c *Checker) builtinMethodScheme(recv types.Type, method string) (*types.Sc
 			return types.Mono(&types.Fn{Params: []types.Type{recv}, Ret: types.Bool, Effects: types.PureRow()}), true
 		case "char_at":
 			return types.Mono(&types.Fn{Params: []types.Type{recv, types.Int}, Ret: types.String, Effects: types.PureRow()}), true
+		case "byte_at":
+			return types.Mono(&types.Fn{Params: []types.Type{recv, types.Int}, Ret: types.Int, Effects: types.PureRow()}), true
 		case "slice":
 			return types.Mono(&types.Fn{Params: []types.Type{recv, types.Int, types.Int}, Ret: types.String, Effects: types.PureRow()}), true
 		case "split":
@@ -367,6 +384,9 @@ func (c *Checker) builtinMethodScheme(recv types.Type, method string) (*types.Sc
 			return types.Mono(&types.Fn{Params: []types.Type{recv}, Ret: types.ResultOf(types.Float, types.String), Effects: types.PureRow()}), true
 		}
 	case "Option":
+		if len(con.Args) < 1 {
+			return nil, false
+		}
 		inner := con.Args[0]
 		switch method {
 		case "is_some", "is_none":
@@ -377,6 +397,9 @@ func (c *Checker) builtinMethodScheme(recv types.Type, method string) (*types.Sc
 			return types.Mono(&types.Fn{Params: []types.Type{recv}, Ret: inner, Effects: types.PureRow()}), true
 		}
 	case "Result":
+		if len(con.Args) < 1 {
+			return nil, false
+		}
 		okT := con.Args[0]
 		switch method {
 		case "is_ok", "is_err":
@@ -394,16 +417,22 @@ func (c *Checker) builtinMethodScheme(recv types.Type, method string) (*types.Sc
 			return &types.Scheme{Vars: []*types.Var{t}, RowVars: []*types.RowVar{e}, Body: &types.Fn{Params: []types.Type{recv, fnTy}, Ret: types.TaskOf(t), Effects: &types.Row{Tail: e}}}, true
 		}
 	case "Task":
+		if len(con.Args) < 1 {
+			return nil, false
+		}
 		if method == "join" {
 			return types.Mono(&types.Fn{Params: []types.Type{recv}, Ret: con.Args[0], Effects: types.PureRow()}), true
 		}
 	case "Chan":
+		if len(con.Args) < 1 {
+			return nil, false
+		}
 		elem := con.Args[0]
 		switch method {
 		case "send":
 			return types.Mono(&types.Fn{Params: []types.Type{recv, elem}, Ret: types.Unit, Effects: types.PureRow()}), true
 		case "recv":
-			return types.Mono(&types.Fn{Params: []types.Type{recv}, Ret: elem, Effects: types.PureRow()}), true
+			return types.Mono(&types.Fn{Params: []types.Type{recv}, Ret: types.OptionOf(elem), Effects: types.PureRow()}), true
 		case "try_recv":
 			return types.Mono(&types.Fn{Params: []types.Type{recv}, Ret: types.OptionOf(elem), Effects: types.PureRow()}), true
 		case "close":

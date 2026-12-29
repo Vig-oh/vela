@@ -7,12 +7,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"vela/internal/ast"
 	"vela/internal/diag"
 	"vela/internal/parser"
 	"vela/internal/span"
 	"vela/std"
+)
+
+type cachedStdEntry struct {
+	mod  *Module
+	deps []*Module // topological order including mod itself
+}
+
+var (
+	stdCacheMu sync.RWMutex
+	stdCache   = map[string]*cachedStdEntry{}
 )
 
 // Module represents a single parsed Vela source module and its resolved imports.
@@ -96,13 +107,45 @@ func (l *Loader) loadStd(modID string, refSpan span.Span) *Module {
 	if m, ok := l.byID[modID]; ok && l.state[modID] == 2 {
 		return m
 	}
+	stdCacheMu.RLock()
+	cached := stdCache[modID]
+	stdCacheMu.RUnlock()
+	if cached != nil {
+		for _, dep := range cached.deps {
+			if l.state[dep.ID] != 2 {
+				l.byID[dep.ID] = dep
+				l.state[dep.ID] = 2
+				l.ordered = append(l.ordered, dep)
+			}
+		}
+		return cached.mod
+	}
+
 	rel := strings.TrimPrefix(modID, "std/") + ".vela"
 	data, err := std.FS.ReadFile(rel)
 	if err != nil {
 		l.diags.Errorf(refSpan, "E0201", "standard library module %q not found", modID)
 		return nil
 	}
-	return l.loadModule(modID, modID+".vela", string(data), true, refSpan)
+	startIdx := len(l.ordered)
+	prevErrs := l.diags.ErrorCount()
+	mod := l.loadModule(modID, modID+".vela", string(data), true, refSpan)
+	if mod != nil && l.diags.ErrorCount() == prevErrs {
+		deps := append([]*Module(nil), l.ordered[startIdx:]...)
+		allStd := true
+		for _, d := range deps {
+			if !d.IsStd {
+				allStd = false
+				break
+			}
+		}
+		if allStd {
+			stdCacheMu.Lock()
+			stdCache[modID] = &cachedStdEntry{mod: mod, deps: deps}
+			stdCacheMu.Unlock()
+		}
+	}
+	return mod
 }
 
 func (l *Loader) loadModule(id, displayName, content string, isStd bool, refSpan span.Span) *Module {
@@ -162,6 +205,10 @@ func (l *Loader) loadModule(id, displayName, content string, isStd bool, refSpan
 		alias := imp.Alias
 		if alias == "" {
 			alias = dep.Name
+		}
+		if prevID, exists := mod.Imports[alias]; exists && prevID != dep.ID {
+			l.diags.Errorf(imp.Span, "E0203", "duplicate import alias %q (already bound to %q)", alias, prevID)
+			continue
 		}
 		mod.Imports[alias] = dep.ID
 	}

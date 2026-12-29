@@ -31,6 +31,9 @@ jobs:
       - name: Check stdlib and examples
         run: ./vela check std/*.vela examples/*.vela
 
+      - name: Check formatting
+        run: make fmt-check
+
       - name: Run inline Vela tests
         run: ./vela test std/ examples/
 

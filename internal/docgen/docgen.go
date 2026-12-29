@@ -50,13 +50,17 @@ func RenderMarkdown(mod *resolve.Module, checked *typecheck.CheckResult) string 
 	if len(typesList) > 0 {
 		sb.WriteString("## Types\n\n")
 		for _, td := range typesList {
-			fmt.Fprintf(&sb, "### `type %s`\n\n", td.Name)
+			tps := ""
+			if len(td.TypeParams) > 0 {
+				tps = "[" + strings.Join(td.TypeParams, ", ") + "]"
+			}
+			fmt.Fprintf(&sb, "### `type %s%s`\n\n", td.Name, tps)
 			if td.Doc != "" {
 				sb.WriteString(td.Doc + "\n\n")
 			}
 			switch td.Kind {
 			case ast.TypeSum:
-				sb.WriteString("```vela\ntype " + td.Name + ":\n")
+				sb.WriteString("```vela\ntype " + td.Name + tps + ":\n")
 				for _, v := range td.Variants {
 					sb.WriteString("    " + v.Name)
 					if len(v.Fields) > 0 {
@@ -74,13 +78,15 @@ func RenderMarkdown(mod *resolve.Module, checked *typecheck.CheckResult) string 
 				}
 				sb.WriteString("```\n\n")
 			case ast.TypeRecord:
-				sb.WriteString("```vela\ntype " + td.Name + ":\n")
+				sb.WriteString("```vela\ntype " + td.Name + tps + ":\n")
 				for _, f := range td.Fields {
 					fmt.Fprintf(&sb, "    %s: %s\n", f.Name, astTypeStr(f.Type))
 				}
 				sb.WriteString("```\n\n")
+			case ast.TypeAlias:
+				fmt.Fprintf(&sb, "```vela\ntype %s%s = %s\n```\n\n", td.Name, tps, astTypeStr(td.Target))
 			case ast.TypeDistinct:
-				fmt.Fprintf(&sb, "```vela\ntype %s = distinct %s\n```\n\n", td.Name, astTypeStr(td.Target))
+				fmt.Fprintf(&sb, "```vela\ntype %s%s = distinct %s\n```\n\n", td.Name, tps, astTypeStr(td.Target))
 			}
 		}
 	}
@@ -88,11 +94,15 @@ func RenderMarkdown(mod *resolve.Module, checked *typecheck.CheckResult) string 
 	if len(effectsList) > 0 {
 		sb.WriteString("## Effects\n\n")
 		for _, ed := range effectsList {
-			fmt.Fprintf(&sb, "### `effect %s`\n\n", ed.Name)
+			tps := ""
+			if len(ed.TypeParams) > 0 {
+				tps = "[" + strings.Join(ed.TypeParams, ", ") + "]"
+			}
+			fmt.Fprintf(&sb, "### `effect %s%s`\n\n", ed.Name, tps)
 			if ed.Doc != "" {
 				sb.WriteString(ed.Doc + "\n\n")
 			}
-			sb.WriteString("```vela\neffect " + ed.Name + ":\n")
+			sb.WriteString("```vela\neffect " + ed.Name + tps + ":\n")
 			for _, op := range ed.Ops {
 				fmt.Fprintf(&sb, "    %s\n", fnSigStr(op, checked, mod.ID))
 			}
@@ -103,9 +113,20 @@ func RenderMarkdown(mod *resolve.Module, checked *typecheck.CheckResult) string 
 	if len(traitsList) > 0 {
 		sb.WriteString("## Traits\n\n")
 		for _, tr := range traitsList {
-			fmt.Fprintf(&sb, "### `trait %s`\n\n", tr.Name)
+			tps := ""
+			if len(tr.TypeParams) > 0 {
+				tps = "[" + strings.Join(tr.TypeParams, ", ") + "]"
+			}
+			fmt.Fprintf(&sb, "### `trait %s%s`\n\n", tr.Name, tps)
 			if tr.Doc != "" {
 				sb.WriteString(tr.Doc + "\n\n")
+			}
+			if len(tr.Methods) > 0 {
+				sb.WriteString("```vela\ntrait " + tr.Name + tps + ":\n")
+				for _, m := range tr.Methods {
+					fmt.Fprintf(&sb, "    %s\n", fnSigStr(m, checked, mod.ID))
+				}
+				sb.WriteString("```\n\n")
 			}
 		}
 	}
@@ -212,7 +233,15 @@ func fnSigStr(fn *ast.FnDecl, checked *typecheck.CheckResult, modID string) stri
 	if fn.Effects != nil {
 		var es []string
 		for _, r := range fn.Effects.Effects {
-			es = append(es, r.Name)
+			name := r.Name
+			if len(r.Args) > 0 {
+				ap := make([]string, len(r.Args))
+				for i, a := range r.Args {
+					ap[i] = astTypeStr(a)
+				}
+				name += "[" + strings.Join(ap, ", ") + "]"
+			}
+			es = append(es, name)
 		}
 		if fn.Effects.Rest != "" {
 			sig += " ! {" + strings.Join(es, ", ") + " | " + fn.Effects.Rest + "}"
@@ -259,7 +288,29 @@ func astTypeStr(t ast.TypeExpr) string {
 		for i, p := range x.Params {
 			parts[i] = astTypeStr(p)
 		}
-		return "fn(" + strings.Join(parts, ", ") + ") -> " + astTypeStr(x.Ret)
+		out := "fn(" + strings.Join(parts, ", ") + ") -> " + astTypeStr(x.Ret)
+		if x.Effects != nil {
+			var es []string
+			for _, r := range x.Effects.Effects {
+				name := r.Name
+				if len(r.Args) > 0 {
+					ap := make([]string, len(r.Args))
+					for j, a := range r.Args {
+						ap[j] = astTypeStr(a)
+					}
+					name += "[" + strings.Join(ap, ", ") + "]"
+				}
+				es = append(es, name)
+			}
+			if x.Effects.Rest != "" {
+				out += " ! {" + strings.Join(es, ", ") + " | " + x.Effects.Rest + "}"
+			} else if len(es) == 1 {
+				out += " ! " + es[0]
+			} else if len(es) > 1 {
+				out += " ! {" + strings.Join(es, ", ") + "}"
+			}
+		}
+		return out
 	}
 	return "_"
 }

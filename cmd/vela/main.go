@@ -24,7 +24,7 @@ import (
 	"vela/internal/vm"
 )
 
-const version = "1.1.0"
+const version = "1.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -295,7 +295,8 @@ func cmdTest(args []string, color bool) {
 		for _, tc := range bc.Tests {
 			// Only run tests declared in the target file itself (not imported std/prelude tests twice).
 			abs, _ := filepath.Abs(f)
-			if tc.File != abs && tc.File != f && !strings.HasSuffix(tc.File, filepath.Base(f)) {
+			tcAbs, _ := filepath.Abs(tc.File)
+			if filepath.Clean(tcAbs) != filepath.Clean(abs) {
 				continue
 			}
 			if filter != "" && !strings.Contains(tc.Name, filter) {

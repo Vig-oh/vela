@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"strconv"
@@ -23,17 +24,20 @@ type VM struct {
 	frames   []Frame
 	handlers []HandlerFrame
 	scopes   []*TaskScope
-	stdout   io.Writer
-	stdin    *bufio.Reader
-	args     []string
-	randSrc  *rand.Rand
+	stdout    io.Writer
+	stdin     *bufio.Reader
+	ioMu      *sync.Mutex
+	args      []string
+	randSrc   *rand.Rand
+	preloaded map[string]Value
 }
 
 // Options configures VM I/O streams and CLI arguments (great for tests and WASM!).
 type Options struct {
-	Stdout io.Writer
-	Stdin  io.Reader
-	Args   []string
+	Stdout    io.Writer
+	Stdin     io.Reader
+	Args      []string
+	Preloaded map[string]Value
 }
 
 // New creates a VM ready to run prog.
@@ -49,15 +53,20 @@ func New(prog *bytecode.Program, opts Options) *VM {
 		in = bufio.NewReader(os.Stdin)
 	}
 	vm := &VM{
-		prog:     prog,
-		globals:  map[string]Value{},
-		globalMu: &sync.RWMutex{},
-		stdout:   out,
-		stdin:    in,
-		args:     opts.Args,
-		randSrc:  rand.New(rand.NewSource(time.Now().UnixNano())),
+		prog:      prog,
+		globals:   map[string]Value{},
+		globalMu:  &sync.RWMutex{},
+		stdout:    out,
+		stdin:     in,
+		ioMu:      &sync.Mutex{},
+		args:      opts.Args,
+		randSrc:   rand.New(rand.NewSource(time.Now().UnixNano())),
+		preloaded: opts.Preloaded,
 	}
 	vm.registerGlobals()
+	for k, val := range opts.Preloaded {
+		vm.globals[k] = val
+	}
 	return vm
 }
 
@@ -75,6 +84,7 @@ func (v *VM) fork() *VM {
 		globalMu: &sync.RWMutex{},
 		stdout:   v.stdout,
 		stdin:    v.stdin,
+		ioMu:     v.ioMu,
 		args:     v.args,
 		randSrc:  rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -86,12 +96,15 @@ func (v *VM) registerGlobals() {
 	}
 	// Built-in functions
 	v.globals["print"] = builtin("print", func(vm *VM, args []Value) (Value, error) {
+		vm.ioMu.Lock()
 		for _, a := range args {
 			fmt.Fprint(vm.stdout, a.Display())
 		}
+		vm.ioMu.Unlock()
 		return UnitVal(), nil
 	})
 	v.globals["println"] = builtin("println", func(vm *VM, args []Value) (Value, error) {
+		vm.ioMu.Lock()
 		for i, a := range args {
 			if i > 0 {
 				fmt.Fprint(vm.stdout, " ")
@@ -99,6 +112,7 @@ func (v *VM) registerGlobals() {
 			fmt.Fprint(vm.stdout, a.Display())
 		}
 		fmt.Fprintln(vm.stdout)
+		vm.ioMu.Unlock()
 		return UnitVal(), nil
 	})
 	v.globals["assert"] = builtin("assert", func(vm *VM, args []Value) (Value, error) {
@@ -173,10 +187,10 @@ func (v *VM) registerGlobals() {
 		return valLen(args[0])
 	})
 	v.globals["chan_new"] = builtin("chan_new", func(vm *VM, args []Value) (Value, error) {
-		return Value{Kind: KindChan, Chan: &VChan{ch: make(chan Value, 64)}}, nil
+		return Value{Kind: KindChan, Chan: newVChan(64)}, nil
 	})
 	v.globals["chan_buffered"] = builtin("chan_buffered", func(vm *VM, args []Value) (Value, error) {
-		return Value{Kind: KindChan, Chan: &VChan{ch: make(chan Value, int(args[0].Int))}}, nil
+		return Value{Kind: KindChan, Chan: newVChan(int(args[0].Int))}, nil
 	})
 	v.globals["map"] = builtin("map", func(vm *VM, args []Value) (Value, error) {
 		xs, fn := args[0].List, args[1]
@@ -231,7 +245,13 @@ func builtin(name string, fn func(vm *VM, args []Value) (Value, error)) Value {
 // Init runs all top-level global constant initializers.
 func (v *VM) Init() error {
 	for _, fnIdx := range v.prog.InitFns {
-		if _, err := v.callClosure(&Closure{Fn: v.prog.Fns[fnIdx]}, nil); err != nil {
+		fn := v.prog.Fns[fnIdx]
+		if v.preloaded != nil && strings.HasPrefix(fn.Name, "$init_") {
+			if _, ok := v.preloaded[strings.TrimPrefix(fn.Name, "$init_")]; ok {
+				continue
+			}
+		}
+		if _, err := v.callClosure(&Closure{Fn: fn}, nil); err != nil {
 			return err
 		}
 	}
@@ -275,24 +295,6 @@ func (v *VM) callValue(callee Value, args []Value) (Value, error) {
 }
 
 func (v *VM) callClosure(cl *Closure, args []Value) (Value, error) {
-	sub := &VM{
-		prog:     v.prog,
-		globals:  v.globals,
-		globalMu: v.globalMu,
-		stdout:   v.stdout,
-		stdin:    v.stdin,
-		args:     v.args,
-		randSrc:  v.randSrc,
-		handlers: v.handlers, // share outer handlers? Wait: nested handler performs need clean unwind!
-	}
-	// If there is an active handler, execute inside current VM frame stack via run(targetDepth)
-	// so OpPerform can unwind across Go call boundaries!
-	if len(v.frames) > 0 && len(v.handlers) > 0 {
-		baseFrames := len(v.frames)
-		v.pushFrame(cl, args)
-		return v.runUntil(baseFrames)
-	}
-	_ = sub
 	baseFrames := len(v.frames)
 	v.pushFrame(cl, args)
 	return v.runUntil(baseFrames)
@@ -502,6 +504,9 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				if b.Int == 0 {
 					return UnitVal(), v.runtimeErr(frame, ins.Line, "division by zero")
 				}
+				if a.Int == math.MinInt64 && b.Int == -1 {
+					return UnitVal(), v.runtimeErr(frame, ins.Line, "integer overflow in division")
+				}
 				v.push(IntVal(a.Int / b.Int))
 			}
 		case bytecode.OpMod:
@@ -509,12 +514,18 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			if b.Int == 0 {
 				return UnitVal(), v.runtimeErr(frame, ins.Line, "modulo by zero")
 			}
+			if a.Int == math.MinInt64 && b.Int == -1 {
+				return UnitVal(), v.runtimeErr(frame, ins.Line, "integer overflow in modulo")
+			}
 			v.push(IntVal(a.Int % b.Int))
 		case bytecode.OpNeg:
 			a := v.pop()
 			if a.Kind == KindFloat {
 				v.push(FloatVal(-a.Float))
 			} else {
+				if a.Int == math.MinInt64 {
+					return UnitVal(), v.runtimeErr(frame, ins.Line, "integer overflow in negation")
+				}
 				v.push(IntVal(-a.Int))
 			}
 		case bytecode.OpNot:
@@ -539,12 +550,20 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			v.push(BoolVal(compareVals(a, b) >= 0))
 		case bytecode.OpRange, bytecode.OpRangeInc:
 			b, a := v.pop().Int, v.pop().Int
-			if ins.Op == bytecode.OpRangeInc {
-				b++
-			}
 			var xs []Value
-			for i := a; i < b; i++ {
-				xs = append(xs, IntVal(i))
+			if ins.Op == bytecode.OpRangeInc {
+				if a <= b {
+					for i := a; ; i++ {
+						xs = append(xs, IntVal(i))
+						if i == b {
+							break
+						}
+					}
+				}
+			} else {
+				for i := a; i < b; i++ {
+					xs = append(xs, IntVal(i))
+				}
 			}
 			v.push(ListVal(xs))
 		case bytecode.OpJump:
@@ -603,13 +622,20 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			v.push(ClosureVal(&Closure{Fn: fn, Upvals: upvals}))
 		case bytecode.OpCall:
 			callee := v.pop()
-			args := make([]Value, ins.A)
-			for i := ins.A - 1; i >= 0; i-- {
-				args[i] = v.pop()
-			}
 			if callee.Kind == KindClosure {
-				v.pushFrame(callee.Closure, args)
+				base := len(v.stack) - ins.A
+				v.pushFrame(callee.Closure, v.stack[base:])
+				v.stack = v.stack[:base]
+			} else if callee.Kind == KindBuiltin && v.tryPushListHelper(callee.Builtin.Name, ins.A) {
+				// Pushed bytecode helper frame so algebraic effects/continuations unwind cleanly.
 			} else {
+				var args []Value
+				if ins.A > 0 {
+					base := len(v.stack) - ins.A
+					args = make([]Value, ins.A)
+					copy(args, v.stack[base:])
+					v.stack = v.stack[:base]
+				}
 				res, err := v.callValue(callee, args)
 				if err != nil {
 					return UnitVal(), v.runtimeErr(frame, ins.Line, "%v", err)
@@ -646,6 +672,28 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				}
 			}
 			if len(v.frames) == targetDepth {
+				return retVal, nil
+			}
+			v.push(retVal)
+		case bytecode.OpReturnFn:
+			retVal := v.pop()
+			// Unwind any enclosing handle-body thunks plus the enclosing non-handle-body fn frame.
+			for len(v.frames) > 0 && v.frames[len(v.frames)-1].Closure.Fn.IsHandleBody {
+				v.frames = v.frames[:len(v.frames)-1]
+			}
+			baseStack := len(v.stack)
+			if len(v.frames) > 0 {
+				baseStack = v.frames[len(v.frames)-1].Base
+				v.frames = v.frames[:len(v.frames)-1]
+			}
+			if baseStack <= len(v.stack) {
+				v.stack = v.stack[:baseStack]
+			}
+			// Drop any handler frames installed inside the unwound function(s).
+			for len(v.handlers) > 0 && v.handlers[len(v.handlers)-1].FrameIdx >= len(v.frames) {
+				v.handlers = v.handlers[:len(v.handlers)-1]
+			}
+			if len(v.frames) <= targetDepth {
 				return retVal, nil
 			}
 			v.push(retVal)
@@ -816,16 +864,47 @@ func cloneHandlers(src []HandlerFrame, baseFrame, baseStack int) []HandlerFrame 
 	return out
 }
 
+func (v *VM) tryPushListHelper(name string, argc int) bool {
+	fnIdx := -1
+	switch name {
+	case "map":
+		if argc == 2 && v.prog.ListMapFn >= 0 {
+			fnIdx = v.prog.ListMapFn
+		}
+	case "filter":
+		if argc == 2 && v.prog.ListFilterFn >= 0 {
+			fnIdx = v.prog.ListFilterFn
+		}
+	case "fold":
+		if argc == 3 && v.prog.ListFoldFn >= 0 {
+			fnIdx = v.prog.ListFoldFn
+		}
+	}
+	if fnIdx < 0 {
+		return false
+	}
+	base := len(v.stack) - argc
+	v.pushFrame(&Closure{Fn: v.prog.Fns[fnIdx]}, v.stack[base:])
+	v.stack = v.stack[:base]
+	return true
+}
+
 func (v *VM) defaultEffect(opName string, args []Value) (Value, error) {
 	switch opName {
 	case "IO.print":
+		v.ioMu.Lock()
 		fmt.Fprint(v.stdout, args[0].Display())
+		v.ioMu.Unlock()
 		return UnitVal(), nil
 	case "IO.println":
+		v.ioMu.Lock()
 		fmt.Fprintln(v.stdout, args[0].Display())
+		v.ioMu.Unlock()
 		return UnitVal(), nil
 	case "IO.read_line":
+		v.ioMu.Lock()
 		line, err := v.stdin.ReadString('\n')
+		v.ioMu.Unlock()
 		if err != nil && len(line) == 0 {
 			return StrVal(""), nil
 		}
@@ -847,7 +926,9 @@ func (v *VM) defaultEffect(opName string, args []Value) (Value, error) {
 	case "Clock.now_ms":
 		return IntVal(time.Now().UnixMilli()), nil
 	case "Clock.sleep_ms":
-		time.Sleep(time.Duration(args[0].Int) * time.Millisecond)
+		if args[0].Int > 0 {
+			time.Sleep(time.Duration(args[0].Int) * time.Millisecond)
+		}
 		return UnitVal(), nil
 	case "Rand.int":
 		n := args[0].Int
@@ -959,6 +1040,10 @@ func (v *VM) callMethod(recv Value, method string, args []Value) (Value, bool, e
 			}
 			return BoolVal(false), false, nil
 		case "map":
+			if v.prog.ListMapFn >= 0 && len(args) == 1 {
+				v.pushFrame(&Closure{Fn: v.prog.Fns[v.prog.ListMapFn]}, []Value{recv, args[0]})
+				return UnitVal(), true, nil
+			}
 			out := make([]Value, len(recv.List))
 			for i, x := range recv.List {
 				r, err := v.callValue(args[0], []Value{x})
@@ -969,6 +1054,10 @@ func (v *VM) callMethod(recv Value, method string, args []Value) (Value, bool, e
 			}
 			return ListVal(out), false, nil
 		case "filter":
+			if v.prog.ListFilterFn >= 0 && len(args) == 1 {
+				v.pushFrame(&Closure{Fn: v.prog.Fns[v.prog.ListFilterFn]}, []Value{recv, args[0]})
+				return UnitVal(), true, nil
+			}
 			var out []Value
 			for _, x := range recv.List {
 				r, err := v.callValue(args[0], []Value{x})
@@ -981,6 +1070,10 @@ func (v *VM) callMethod(recv Value, method string, args []Value) (Value, bool, e
 			}
 			return ListVal(out), false, nil
 		case "fold":
+			if v.prog.ListFoldFn >= 0 && len(args) == 2 {
+				v.pushFrame(&Closure{Fn: v.prog.Fns[v.prog.ListFoldFn]}, []Value{recv, args[0], args[1]})
+				return UnitVal(), true, nil
+			}
 			acc := args[0]
 			for _, x := range recv.List {
 				r, err := v.callValue(args[1], []Value{acc, x})
@@ -1056,6 +1149,12 @@ func (v *VM) callMethod(recv Value, method string, args []Value) (Value, bool, e
 				return StrVal(""), false, nil
 			}
 			return StrVal(recv.Str[idx : idx+1]), false, nil
+		case "byte_at":
+			idx := int(args[0].Int)
+			if idx < 0 || idx >= len(recv.Str) {
+				return IntVal(-1), false, nil
+			}
+			return IntVal(int64(recv.Str[idx])), false, nil
 		case "slice":
 			a, b := int(args[0].Int), int(args[1].Int)
 			if a < 0 {
@@ -1178,23 +1277,16 @@ func (v *VM) callMethod(recv Value, method string, args []Value) (Value, bool, e
 	case KindChan:
 		switch method {
 		case "send":
-			recv.Chan.ch <- args[0]
+			if err := recv.Chan.Send(args[0]); err != nil {
+				return UnitVal(), false, err
+			}
 			return UnitVal(), false, nil
 		case "recv":
-			val := <-recv.Chan.ch
-			return val, false, nil
+			return recv.Chan.Recv(), false, nil
 		case "try_recv":
-			select {
-			case val, ok := <-recv.Chan.ch:
-				if !ok {
-					return CtorVal("Option.None"), false, nil
-				}
-				return CtorVal("Option.Some", val), false, nil
-			default:
-				return CtorVal("Option.None"), false, nil
-			}
+			return recv.Chan.TryRecv(), false, nil
 		case "close":
-			close(recv.Chan.ch)
+			recv.Chan.Close()
 			return UnitVal(), false, nil
 		}
 	case KindInt:

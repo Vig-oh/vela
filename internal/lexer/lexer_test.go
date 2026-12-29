@@ -88,3 +88,36 @@ func TestLexerRangesAndMethodOnInt(t *testing.T) {
 		}
 	}
 }
+
+func TestLexerUTF8AndEdgeCases(t *testing.T) {
+	var bag diag.Bag
+	res := Tokenize(span.NewFile("utf8.vela", "let čćđšž = 1\nčćđšž %= 2\n"), &bag)
+	if bag.HasErrors() {
+		t.Fatalf("unexpected errors for UTF-8 ident and %%=:\n%s", bag.RenderAll(false))
+	}
+	foundPctEq := false
+	foundUTF8 := false
+	for _, tk := range res.Tokens {
+		if tk.Kind == token.Ident && tk.Raw == "čćđšž" {
+			foundUTF8 = true
+		}
+		if tk.Kind == token.PercentEq {
+			foundPctEq = true
+		}
+	}
+	if !foundUTF8 || !foundPctEq {
+		t.Fatalf("expected UTF-8 ident and PercentEq token; got %+v", res.Tokens)
+	}
+
+	var parenBag diag.Bag
+	Tokenize(span.NewFile("unclosed.vela", "foo(1, 2\n"), &parenBag)
+	if !parenBag.HasErrors() {
+		t.Fatal("expected error for unclosed '('")
+	}
+
+	var expBag diag.Bag
+	Tokenize(span.NewFile("badexp.vela", "let x = 1e+\n"), &expBag)
+	if !expBag.HasErrors() {
+		t.Fatal("expected error for exponent with no digits '1e+'")
+	}
+}

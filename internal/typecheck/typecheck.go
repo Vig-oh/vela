@@ -15,14 +15,15 @@ import (
 
 // Checker performs module-level and expression-level type & effect checking.
 type Checker struct {
-	prog     *resolve.Program
-	diags    *diag.Bag
-	res      *CheckResult
-	builtins map[string]Binding
-	modEnvs  map[string]*ModEnv
-	curMod   *ModEnv
-	curScope *scope
-	level    int
+	prog      *resolve.Program
+	diags     *diag.Bag
+	res       *CheckResult
+	builtins  map[string]Binding
+	modEnvs   map[string]*ModEnv
+	curMod    *ModEnv
+	curScope  *scope
+	level     int
+	lambdaMut map[ast.Expr]bool
 }
 
 // Check type-checks an entire resolved Program, appending diagnostics to diags.
@@ -31,11 +32,12 @@ func Check(prog *resolve.Program, diags *diag.Bag) *CheckResult {
 		return nil
 	}
 	c := &Checker{
-		prog:     prog,
-		diags:    diags,
-		res:      newCheckResult(),
-		builtins: map[string]Binding{},
-		modEnvs:  map[string]*ModEnv{},
+		prog:      prog,
+		diags:     diags,
+		res:       newCheckResult(),
+		builtins:  map[string]Binding{},
+		modEnvs:   map[string]*ModEnv{},
+		lambdaMut: map[ast.Expr]bool{},
 	}
 	c.registerBuiltins()
 
@@ -381,6 +383,13 @@ func (c *Checker) populateDecls(mod *resolve.Module) {
 			}
 		case *ast.LetDecl:
 			c.res.Globals[d.Name] = d
+			var gty types.Type
+			if d.Type != nil {
+				gty = c.resolveTypeExpr(d.Type, nil, nil)
+			} else {
+				gty = c.res.Env.FreshVar(1)
+			}
+			c.curMod.Vars[d.Name] = Binding{Name: d.Name, Scheme: types.Mono(gty), DefSpan: d.Span, Doc: d.Doc}
 		case *ast.TestDecl:
 			c.res.Tests = append(c.res.Tests, d)
 		}
@@ -662,9 +671,13 @@ func (c *Checker) checkModuleBodies(mod *resolve.Module) {
 			c.curScope = newScope(baseScope)
 			c.level = 1
 			valTy := c.inferExpr(d.Value)
-			if d.Type != nil {
+			if existing, ok := c.curMod.Vars[d.Name]; ok && existing.Scheme != nil {
+				c.expectType(d.Value.GetSpan(), existing.Scheme.Body, valTy, "in constant '"+d.Name+"'")
+				valTy = types.Prune(existing.Scheme.Body)
+			} else if d.Type != nil {
 				annTy := c.resolveTypeExpr(d.Type, nil, nil)
 				c.expectType(d.Value.GetSpan(), annTy, valTy, "in constant '"+d.Name+"'")
+				valTy = annTy
 			}
 			baseScope.vars[d.Name] = Binding{Name: d.Name, Scheme: types.Mono(valTy), DefSpan: d.Span, Doc: d.Doc}
 			c.curMod.Vars[d.Name] = baseScope.vars[d.Name]
@@ -773,19 +786,17 @@ func isUnit(t types.Type) bool {
 }
 
 func (c *Checker) recordEffect(eff types.Effect, sp span.Span) {
-	fnScope := c.enclosingFnScope()
+	fnScope := c.enclosingEffScope()
 	if fnScope == nil {
 		return
 	}
 	effRow := types.ClosedRow(eff)
 	if err := c.res.Env.UnifyRow(fnScope.fnEff, effRow); err != nil {
-		// Wait: UnifyRow fails if fnEff is closed and missing eff.
-		// Track for helpful pub fn suggestion instead of generic row message when possible.
+		fnScope.effUsed = append(fnScope.effUsed, eff)
+		fnScope.effUses = append(fnScope.effUses, effUse{eff: eff, op: "", sp: sp})
 		if fnScope.fnDecl != nil && fnScope.fnDecl.Pub && fnScope.fnDecl.Effects == nil {
-			fnScope.effUsed = append(fnScope.effUsed, eff)
 			return
 		}
-		fnScope.effUsed = append(fnScope.effUsed, eff)
 		c.diags.Add(diag.Diagnostic{
 			Severity: diag.Error,
 			Code:     "E0311",
@@ -796,6 +807,7 @@ func (c *Checker) recordEffect(eff types.Effect, sp span.Span) {
 		return
 	}
 	fnScope.effUsed = append(fnScope.effUsed, eff)
+	fnScope.effUses = append(fnScope.effUses, effUse{eff: eff, op: "", sp: sp})
 }
 
 func (c *Checker) mergeEffectRow(row *types.Row, sp span.Span) {
@@ -806,17 +818,20 @@ func (c *Checker) mergeEffectRow(row *types.Row, sp span.Span) {
 	if len(r.Effects) == 0 && r.Tail == nil {
 		return
 	}
-	fnScope := c.enclosingFnScope()
-	if fnScope == nil {
+	effScope := c.enclosingEffScope()
+	if effScope == nil {
 		return
 	}
-	// Each concrete effect in r must be allowed by fnScope.fnEff (if fnEff is open, add it).
 	for _, eff := range r.Effects {
-		c.mergeSingleEffect(fnScope, eff, sp)
+		c.mergeSingleEffectOp(effScope, eff, "", sp)
 	}
 }
 
 func (c *Checker) mergeSingleEffect(fnScope *scope, eff types.Effect, sp span.Span) {
+	c.mergeSingleEffectOp(fnScope, eff, "", sp)
+}
+
+func (c *Checker) mergeSingleEffectOp(fnScope *scope, eff types.Effect, op string, sp span.Span) {
 	target := types.PruneRow(fnScope.fnEff)
 	for _, existing := range target.Effects {
 		if existing.Name == eff.Name && len(existing.Args) == len(eff.Args) {
@@ -828,6 +843,10 @@ func (c *Checker) mergeSingleEffect(fnScope *scope, eff types.Effect, sp span.Sp
 				}
 			}
 			if ok {
+				if fnScope.inHandleBody {
+					fnScope.effUsed = append(fnScope.effUsed, eff)
+					fnScope.effUses = append(fnScope.effUses, effUse{eff: eff, op: op, sp: sp})
+				}
 				return
 			}
 		}
@@ -836,9 +855,11 @@ func (c *Checker) mergeSingleEffect(fnScope *scope, eff types.Effect, sp span.Sp
 		nv := c.res.Env.FreshRowVar(target.Tail.Level)
 		target.Tail.Link = &types.Row{Effects: []types.Effect{eff}, Tail: nv}
 		fnScope.effUsed = append(fnScope.effUsed, eff)
+		fnScope.effUses = append(fnScope.effUses, effUse{eff: eff, op: op, sp: sp})
 		return
 	}
 	fnScope.effUsed = append(fnScope.effUsed, eff)
+	fnScope.effUses = append(fnScope.effUses, effUse{eff: eff, op: op, sp: sp})
 	if fnScope.fnDecl != nil && fnScope.fnDecl.Pub && fnScope.fnDecl.Effects == nil {
 		return
 	}
@@ -854,6 +875,15 @@ func (c *Checker) mergeSingleEffect(fnScope *scope, eff types.Effect, sp span.Sp
 func (c *Checker) enclosingFnScope() *scope {
 	for s := c.curScope; s != nil; s = s.parent {
 		if s.inFn {
+			return s
+		}
+	}
+	return nil
+}
+
+func (c *Checker) enclosingEffScope() *scope {
+	for s := c.curScope; s != nil; s = s.parent {
+		if s.inFn || s.inHandleBody {
 			return s
 		}
 	}
@@ -1097,6 +1127,12 @@ func (c *Checker) inferBlock(b *ast.BlockExpr) types.Type {
 				valTy = ann
 			}
 			c.bindPattern(stmt.Pat, valTy, stmt.Mut)
+			if vp, ok := stmt.Pat.(*ast.VarPat); ok && c.lambdaMut[stmt.Value] {
+				if b, found := c.curScope.vars[vp.Name]; found {
+					b.CapturesMut = true
+					c.curScope.vars[vp.Name] = b
+				}
+			}
 			last = types.Unit
 		case *ast.AssignStmt:
 			b, declScope, ok := c.curScope.lookup(stmt.Target)
@@ -1122,8 +1158,28 @@ func (c *Checker) inferBlock(b *ast.BlockExpr) types.Type {
 						Hint:     "send updates through a typed Chan[T] or return a value and call .join()",
 					})
 				}
+				c.markLambdaMutCapture(declScope)
 				vt := c.inferExpr(stmt.Value)
 				c.expectType(stmt.Value.GetSpan(), b.Scheme.Body, vt, "in assignment to '"+stmt.Target+"'")
+				if stmt.Op != "=" {
+					targetTy := types.Prune(b.Scheme.Body)
+					switch stmt.Op {
+					case "+=":
+						if con, ok := targetTy.(*types.Con); ok && (con.Name == "String" || con.Name == "Float" || con.Name == "Int") {
+							// valid
+						} else if _, isVar := targetTy.(*types.Var); !isVar {
+							c.diags.ErrorWithLabel(stmt.Span, "E0301", fmt.Sprintf("operator '+=' is not supported on type %s", types.Pretty(targetTy)), "invalid compound assignment")
+						}
+					case "-=", "*=", "/=":
+						if con, ok := targetTy.(*types.Con); ok && (con.Name == "Float" || con.Name == "Int") {
+							// valid
+						} else if _, isVar := targetTy.(*types.Var); !isVar {
+							c.diags.ErrorWithLabel(stmt.Span, "E0301", fmt.Sprintf("operator '%s' is not supported on type %s", stmt.Op, types.Pretty(targetTy)), "invalid compound assignment")
+						}
+					case "%=":
+						c.expectType(stmt.Span, types.Int, targetTy, "in '%='")
+					}
+				}
 			}
 			last = types.Unit
 		case *ast.ForStmt:
@@ -1162,6 +1218,14 @@ func (c *Checker) inferBlock(b *ast.BlockExpr) types.Type {
 		}
 	}
 	return last
+}
+
+func (c *Checker) markLambdaMutCapture(declScope *scope) {
+	for s := c.curScope; s != nil && s != declScope; s = s.parent {
+		if s.inFn && s.fnDecl == nil {
+			s.vars["$captures_mut"] = Binding{Name: "$captures_mut", CapturesMut: true}
+		}
+	}
 }
 
 func (c *Checker) isCapturedAcrossSpawn(declScope *scope) bool {
@@ -1221,10 +1285,22 @@ func (c *Checker) inferBinary(x *ast.BinaryExpr) types.Type {
 				c.expectType(x.Right.GetSpan(), types.String, rt, "in string concatenation")
 				return types.String
 			}
+			if _, isVar := lt.(*types.Var); isVar {
+				if con, ok := rt.(*types.Con); ok && con.Name == "String" {
+					c.expectType(x.Left.GetSpan(), types.String, lt, "in string concatenation")
+					return types.String
+				}
+			}
 		}
 		if con, ok := lt.(*types.Con); ok && con.Name == "Float" {
 			c.expectType(x.Right.GetSpan(), types.Float, rt, "in float '"+x.Op+"'")
 			return types.Float
+		}
+		if _, isVar := lt.(*types.Var); isVar {
+			if con, ok := rt.(*types.Con); ok && con.Name == "Float" {
+				c.expectType(x.Left.GetSpan(), types.Float, lt, "in float '"+x.Op+"'")
+				return types.Float
+			}
 		}
 		c.expectType(x.Left.GetSpan(), types.Int, lt, "in '"+x.Op+"'")
 		c.expectType(x.Right.GetSpan(), types.Int, rt, "in '"+x.Op+"'")
@@ -1258,7 +1334,7 @@ func (c *Checker) inferCall(x *ast.CallExpr) types.Type {
 					for i, tp := range ed.TypeParams {
 						effArgs[i] = tpMap[tp]
 					}
-					c.mergeSingleEffect(c.enclosingFnScopeOrDummy(), types.Effect{Name: ed.Name, Args: effArgs}, x.Span)
+					c.mergeSingleEffectOp(c.enclosingFnScopeOrDummy(), types.Effect{Name: ed.Name, Args: effArgs}, op.Name, x.Span)
 					return retType
 				}
 			}
@@ -1284,6 +1360,16 @@ func (c *Checker) inferCall(x *ast.CallExpr) types.Type {
 				if ft, ok := types.Prune(lamTy).(*types.Fn); ok {
 					c.mergeEffectRow(ft.Effects, x.Span)
 					return types.TaskOf(ft.Ret)
+				}
+			} else if id, ok := x.Args[0].Value.(*ast.IdentExpr); ok {
+				if b, _, found := c.curScope.lookup(id.Name); found && b.CapturesMut {
+					c.diags.Add(diag.Diagnostic{
+						Severity: diag.Error,
+						Code:     "E0330",
+						Message:  fmt.Sprintf("cannot spawn closure '%s' that mutates a captured outer variable", id.Name),
+						Labels:   []diag.Label{{Span: x.Args[0].Span, Message: "would race across threads", Primary: true}},
+						Hint:     "send updates through a typed Chan[T] or return a value and call .join()",
+					})
 				}
 			}
 		}
@@ -1350,6 +1436,15 @@ func (c *Checker) inferCall(x *ast.CallExpr) types.Type {
 			c.expectType(arg.Span, calleeFn.Params[i], at, fmt.Sprintf("in argument %d", i+1))
 		}
 	}
+	// Reject len() on concrete non-container primitive types.
+	if id, ok := x.Callee.(*ast.IdentExpr); ok && id.Name == "len" && len(argTypes) == 1 {
+		if con, ok := types.Prune(argTypes[0]).(*types.Con); ok {
+			switch con.Name {
+			case "Int", "Float", "Bool", "Char", "Unit":
+				c.diags.ErrorWithLabel(x.Args[0].Span, "E0301", fmt.Sprintf("len() is not supported on type %s", con.Name), "expected String, List, Map, or Set")
+			}
+		}
+	}
 	if calleeFn != nil {
 		c.mergeEffectRow(calleeFn.Effects, x.Span)
 		return calleeFn.Ret
@@ -1374,7 +1469,7 @@ func (c *Checker) activeTPMap() map[string]*types.Var {
 }
 
 func (c *Checker) enclosingFnScopeOrDummy() *scope {
-	if s := c.enclosingFnScope(); s != nil {
+	if s := c.enclosingEffScope(); s != nil {
 		return s
 	}
 	return &scope{inFn: true, fnEff: c.res.Env.FreshOpenRow(c.level)}
@@ -1391,8 +1486,11 @@ func (c *Checker) checkCtorCall(cd *CtorDef, x *ast.CallExpr) types.Type {
 	if !ok {
 		return inst
 	}
+	hasSpread := false
+	posIdx := 0
 	for _, arg := range x.Args {
 		if arg.Spread {
+			hasSpread = true
 			bt := c.inferExpr(arg.Value)
 			c.expectType(arg.Span, fnTy.Ret, bt, "in record update spread '..'")
 			continue
@@ -1413,28 +1511,23 @@ func (c *Checker) checkCtorCall(cd *CtorDef, x *ast.CallExpr) types.Type {
 				c.expectType(arg.Span, fnTy.Params[idx], at, "in field '"+arg.Name+"'")
 			}
 		} else {
-			// Positional
 			at := c.inferExpr(arg.Value)
-			_ = at
-		}
-	}
-	// Positional arity check when no spread/named args used.
-	hasNamedOrSpread := false
-	for _, arg := range x.Args {
-		if arg.Spread || arg.Name != "" {
-			hasNamedOrSpread = true
-		}
-	}
-	if !hasNamedOrSpread {
-		if len(x.Args) != len(fnTy.Params) {
-			c.diags.Errorf(x.Span, "E0305", "constructor '%s' expects %d argument(s), got %d", cd.Name, len(fnTy.Params), len(x.Args))
-		} else {
-			for i, arg := range x.Args {
-				if at, ok := c.res.ExprTypes[arg.Value]; ok {
-					c.expectType(arg.Span, fnTy.Params[i], at, fmt.Sprintf("in argument %d of '%s'", i+1, cd.Name))
-				}
+			if posIdx < len(fnTy.Params) {
+				c.expectType(arg.Span, fnTy.Params[posIdx], at, fmt.Sprintf("in argument %d of '%s'", posIdx+1, cd.Name))
+			} else {
+				c.diags.Errorf(arg.Span, "E0305", "constructor '%s' expects at most %d argument(s)", cd.Name, len(fnTy.Params))
 			}
+			posIdx++
 		}
+	}
+	hasNamed := false
+	for _, arg := range x.Args {
+		if arg.Name != "" {
+			hasNamed = true
+		}
+	}
+	if !hasSpread && !hasNamed && len(x.Args) != len(fnTy.Params) {
+		c.diags.Errorf(x.Span, "E0305", "constructor '%s' expects %d argument(s), got %d", cd.Name, len(fnTy.Params), len(x.Args))
 	}
 	return fnTy.Ret
 }
@@ -1508,15 +1601,27 @@ func (c *Checker) inferField(x *ast.FieldExpr) types.Type {
 	objTy := types.Prune(c.inferExpr(x.Obj))
 	if con, ok := objTy.(*types.Con); ok {
 		if td, ok := c.lookupType(con.Name); ok {
+			tpMap := map[string]*types.Var{}
+			typeArgMap := map[string]types.Type{}
+			for i, tp := range td.TypeParams {
+				if i < len(con.Args) {
+					typeArgMap[tp] = con.Args[i]
+				} else {
+					fv := c.res.Env.FreshVar(c.level)
+					tpMap[tp] = fv
+					typeArgMap[tp] = fv
+				}
+			}
+			_ = tpMap
 			if td.Kind == ast.TypeRecord {
 				for _, f := range td.Fields {
 					if f.Name == x.Field {
-						return f.Type
+						return substNamedTypes(f.Type, typeArgMap)
 					}
 				}
 			}
 			if td.Kind == ast.TypeDistinct && x.Field == "value" {
-				return td.Target
+				return substNamedTypes(td.Target, typeArgMap)
 			}
 		}
 	}
@@ -1562,6 +1667,9 @@ func (c *Checker) inferLambdaWithHint(x *ast.LambdaExpr, isSpawn bool, hint *typ
 	bodyTy := c.inferExpr(x.Body)
 	c.curScope = prev
 	c.expectType(x.Body.GetSpan(), ret, bodyTy, "in lambda body")
+	if _, cm := s.vars["$captures_mut"]; cm {
+		c.lambdaMut[x] = true
+	}
 	return &types.Fn{Params: params, Ret: ret, Effects: s.fnEff}
 }
 
@@ -1610,25 +1718,44 @@ func (c *Checker) lookupCtorsForExhaust(t types.Type) ([]exhaust.CtorInfo, bool)
 	if !ok || td.Kind != ast.TypeSum {
 		return nil, false
 	}
+	typeArgMap := map[string]types.Type{}
+	for i, tp := range td.TypeParams {
+		if i < len(con.Args) {
+			typeArgMap[tp] = con.Args[i]
+		} else {
+			typeArgMap[tp] = c.res.Env.FreshVar(c.level)
+		}
+	}
 	out := make([]exhaust.CtorInfo, len(td.Variants))
 	for i, v := range td.Variants {
-		out[i] = exhaust.CtorInfo{Name: td.Name + "." + v.Name, Arity: len(v.Fields)}
+		fnames := make([]string, len(v.Fields))
+		ftypes := make([]types.Type, len(v.Fields))
+		for j, f := range v.Fields {
+			fnames[j] = f.Name
+			ftypes[j] = substNamedTypes(f.Type, typeArgMap)
+		}
+		out[i] = exhaust.CtorInfo{
+			Name:       td.Name + "." + v.Name,
+			Arity:      len(v.Fields),
+			FieldNames: fnames,
+			FieldTypes: ftypes,
+		}
 	}
 	return out, true
 }
 
 func (c *Checker) inferHandle(x *ast.HandleExpr) types.Type {
-	// Evaluate handled expression under a fresh open effect row so handled effects are discharged.
+	// Evaluate handled expression under a fresh open effect row WITHOUT shadowing enclosing fnRet!
 	hs := newScope(c.curScope)
-	hs.inFn = true
+	hs.inHandleBody = true
 	hs.fnEff = c.res.Env.FreshOpenRow(c.level)
-	hs.fnRet = c.res.Env.FreshVar(c.level)
 	prev := c.curScope
 	c.curScope = hs
 	exprTy := c.inferExpr(x.Expr)
 	c.curScope = prev
 
-	handledNames := map[string]bool{}
+	handledOps := map[string]map[string]bool{}
+	handledEffArgs := map[string][]types.Type{}
 	resTy := exprTy
 	hasReturn := false
 	for _, arm := range x.Arms {
@@ -1654,13 +1781,32 @@ func (c *Checker) inferHandle(x *ast.HandleExpr) types.Type {
 		if arm.IsReturn {
 			continue
 		}
-		handledNames[arm.Effect] = true
+		if handledOps[arm.Effect] == nil {
+			handledOps[arm.Effect] = map[string]bool{}
+		}
+		handledOps[arm.Effect][arm.Op] = true
 		as := newScope(c.curScope)
 		as.inHandler = true
 		var opRet types.Type = c.res.Env.FreshVar(c.level)
 		if ed, ok := c.lookupEffect(arm.Effect); ok {
+			tpMap, exists := map[string]*types.Var{}, false
+			if prevArgs, seen := handledEffArgs[arm.Effect]; seen && len(prevArgs) == len(ed.TypeParams) {
+				exists = true
+				for i, tp := range ed.TypeParams {
+					if v, ok := prevArgs[i].(*types.Var); ok {
+						tpMap[tp] = v
+					}
+				}
+			}
+			if !exists {
+				tpMap = c.makeTypeParamMap(ed.TypeParams)
+				effArgs := make([]types.Type, len(ed.TypeParams))
+				for i, tp := range ed.TypeParams {
+					effArgs[i] = tpMap[tp]
+				}
+				handledEffArgs[arm.Effect] = effArgs
+			}
 			if op, ok := ed.Ops[arm.Op]; ok {
-				tpMap := c.makeTypeParamMap(ed.TypeParams)
 				opRet = substNamedVars(op.Ret, tpMap)
 				c.curScope = as
 				for i, p := range arm.Params {
@@ -1690,10 +1836,38 @@ func (c *Checker) inferHandle(x *ast.HandleExpr) types.Type {
 		c.expectType(arm.Body.GetSpan(), resTy, bt, "in handler arm "+arm.Effect+"."+arm.Op)
 	}
 
-	// Propagate only UNHANDLED effects performed inside x.Expr to enclosing function.
-	for _, eff := range hs.effUsed {
-		if !handledNames[eff.Name] {
-			c.mergeSingleEffect(c.enclosingFnScopeOrDummy(), eff, x.Span)
+	// Propagate unhandled effects (and partially-handled effects missing an op!) to enclosing scope.
+	for _, use := range hs.effUses {
+		ops, hasEff := handledOps[use.eff.Name]
+		if !hasEff {
+			c.mergeSingleEffectOp(c.enclosingFnScopeOrDummy(), use.eff, use.op, use.sp)
+			continue
+		}
+		// Check that ALL declared operations of this effect are handled when a whole effect row
+		// is merged (use.op == ""), or that the specific performed operation use.op is handled.
+		allCovered := true
+		if use.op != "" {
+			allCovered = ops[use.op]
+		} else if ed, ok := c.lookupEffect(use.eff.Name); ok && len(ed.Ops) > 0 {
+			for opName := range ed.Ops {
+				if !ops[opName] {
+					allCovered = false
+					break
+				}
+			}
+		}
+		if !allCovered {
+			c.mergeSingleEffectOp(c.enclosingFnScopeOrDummy(), use.eff, use.op, use.sp)
+			continue
+		}
+		// Unify parameterized effect type arguments between performed effect and handler arm.
+		if hArgs, ok := handledEffArgs[use.eff.Name]; ok && len(hArgs) == len(use.eff.Args) {
+			for i := range hArgs {
+				if err := c.res.Env.Unify(hArgs[i], use.eff.Args[i]); err != nil {
+					c.mergeSingleEffectOp(c.enclosingFnScopeOrDummy(), use.eff, use.op, use.sp)
+					break
+				}
+			}
 		}
 	}
 	return resTy
@@ -1780,6 +1954,42 @@ func (c *Checker) bindPattern(p ast.Pattern, ty types.Type, mut bool) {
 			c.bindPattern(f.Pat, ft, mut)
 		}
 	}
+}
+
+func substNamedTypes(t types.Type, typeArgMap map[string]types.Type) types.Type {
+	if len(typeArgMap) == 0 {
+		return t
+	}
+	t = types.Prune(t)
+	switch x := t.(type) {
+	case *types.Var:
+		if rep, ok := typeArgMap[x.Name]; ok {
+			return rep
+		}
+		return x
+	case *types.Con:
+		if len(x.Args) == 0 {
+			return x
+		}
+		args := make([]types.Type, len(x.Args))
+		for i, a := range x.Args {
+			args[i] = substNamedTypes(a, typeArgMap)
+		}
+		return &types.Con{Name: x.Name, Args: args}
+	case *types.Tuple:
+		elems := make([]types.Type, len(x.Elems))
+		for i, a := range x.Elems {
+			elems[i] = substNamedTypes(a, typeArgMap)
+		}
+		return &types.Tuple{Elems: elems}
+	case *types.Fn:
+		params := make([]types.Type, len(x.Params))
+		for i, p := range x.Params {
+			params[i] = substNamedTypes(p, typeArgMap)
+		}
+		return &types.Fn{Params: params, Ret: substNamedTypes(x.Ret, typeArgMap), Effects: x.Effects}
+	}
+	return t
 }
 
 func substNamedVars(t types.Type, tpMap map[string]*types.Var) types.Type {
