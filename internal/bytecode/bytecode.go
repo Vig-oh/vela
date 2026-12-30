@@ -196,13 +196,14 @@ type CtorMeta struct {
 
 // Function is a compiled bytecode function or closure template.
 type Function struct {
-	Name         string
-	Arity        int
-	NumLocals    int
-	Code         []Instr
-	Upvalues     []UpvalueDesc
-	FileName     string
-	IsHandleBody bool
+	Name              string
+	Arity             int
+	NumLocals         int
+	Code              []Instr
+	Upvalues          []UpvalueDesc
+	FileName          string
+	IsHandleBody      bool
+	HasCapturedLocals bool
 }
 
 // TestEntry describes a compiled inline test block.
@@ -660,6 +661,7 @@ func (c *Compiler) resolveUpvalue(s *fnScope, name string) (int, bool) {
 		return -1, false
 	}
 	if slot, ok := c.resolveLocal(s.parent, name); ok {
+		s.parent.fn.HasCapturedLocals = true
 		return c.addUpval(s, true, slot, name), true
 	}
 	if uIdx, ok := c.resolveUpvalue(s.parent, name); ok {

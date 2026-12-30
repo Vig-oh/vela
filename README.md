@@ -93,17 +93,23 @@ Measured locally on Linux `x86_64` (Go 1.26.1, GCC 13.3.0, `rustc 1.101.0`):
 | **Vela native** (`vela build --release`) | **`2ms`** | **257.3× faster than the VM** (unboxed + FBIP reuse + static strings) |
 | **Raw C** (`gcc -O3`) | `2ms` | Theoretical ceiling |
 
+### Incremental Build Cache (`--release`, `~/.cache/vela/v1/f1/`)
+| Program | Cold Build | Edit Build (cached `vela_rt.o`) | Warm Build (cached `.bin`) |
+| :--- | :---: | :---: | :---: |
+| `vs_rust.vela` | `3,258ms` | **`486ms`** | **`10ms`** |
+| `concurrent_wordfreq.vela` | `4,099ms` | `1,574ms` | **`14ms`** |
+
 ### Head-to-head vs Rust (`-C opt-level=3`, median of 3 runs)
-| Benchmark | Vela v1.2 (`-O3`) | Rust (`-C opt-level=3`) | Notes |
+| Benchmark | Vela v1.3 (`-O3`) | Rust (`-C opt-level=3`) | Notes |
 | :--- | :---: | :---: | :--- |
-| Recursive `fib(38)` (`39,088,169`) | **`134ms`** | `184ms` | Vela **1.37× faster** (unboxed C99 `vfu_*`) |
-| Count primes `< 200,000` (`17,984`) | **`46ms`** | **`46ms`** | Tie |
-| 200,000 string appends (`s = s + "a"`) | `3ms` | **`0ms`** | Linear in both (Perceus FBIP reuse) |
-| 50,000 map inserts + 50,000 lookups | `15ms` | **`4ms`** | Tagged `VelaVal` map vs Rust `HashMap` |
-| 500,000 list pushes | `14ms` | **`3ms`** | 16-byte `VelaVal` + RC vs raw `Vec<i64>` |
+| Recursive `fib(38)` (`39,088,169`) | **`173ms`** | `212ms` | Vela faster (unboxed C99 `vfu_*`) |
+| Count primes `< 200,000` (`17,984`) | **`60ms`** | `61ms` | Tie |
+| 200,000 string appends (`s = s + "a"`) | `2ms` | **`0ms`** | Linear in both (Perceus FBIP reuse) |
+| 50,000 map inserts + 50,000 lookups | `14ms` | **`6ms`** | `mix64` + `int32_t` buckets vs Rust `HashMap` |
+| 500,000 list pushes | `13ms` | **`4ms`** | Inline `vela_list_push_int_own` vs raw `Vec<i64>` |
 | Binary size (unstripped) | **`72 KB`** | `4.5 MB` | ~62× smaller native binary |
 
-*Pure monomorphic `Int`/`Float`/`Bool` functions are automatically lowered to unboxed C99 fast paths (`vfu_*`) while keeping `VelaVal` as the general polymorphic fallback.*
+*Pure monomorphic `Int`/`Float`/`Bool` functions are automatically lowered to unboxed C99 fast paths (`vfu_*`) while keeping `VelaVal` as the general polymorphic fallback. Pure `fib(28)` on the VM uses a flat locals slab (`126 KB / 122 allocs`, down from `189 MB / 2,057,055 allocs`).*
 
 ---
 
@@ -154,11 +160,12 @@ make install
 
 | Command | Purpose |
 | :--- | :--- |
-| `vela run <file.vela> [-- args]` | Run on the bytecode VM (supports full multi-shot effects) |
-| `vela check <file\|dir...>` | Type-check, effect-check, and verify match exhaustiveness |
-| `vela build <file.vela> [-o out] [--release\|--sanitize\|--emit-c]` | Compile to a standalone native binary via C99 + GCC |
+| `vela run <file.vela> [--no-cache] [-- args]` | Run on the bytecode VM (supports full multi-shot effects + cached bytecode) |
+| `vela check <file\|dir...> [--no-cache]` | Incremental type-check, effect-check, and exhaustiveness verification |
+| `vela build <file.vela> [-o out] [--release\|--sanitize\|--emit-c\|--no-cache]` | Compile to a standalone native binary via C99 + GCC with cached `vela_rt.o`/`.bin` |
 | `vela fmt <file\|dir...> [--check]` | Canonical comment-preserving AST formatter |
-| `vela test [path...] [--filter str]` | Run inline `test "..."` blocks in parallel |
+| `vela test [path...] [--filter str] [--no-cache]` | Run inline `test "..."` blocks in parallel (skips unchanged passing tests) |
+| `vela cache <stats\|clear\|prune [--max-mb N] [--dry-run]>` | Inspect, prune, or clear `~/.cache/vela` |
 | `vela doc <file.vela> [--html]` | Generate Markdown or standalone HTML API documentation |
 | `vela repl` | Interactive REPL with `:type`, `:effects`, and `:disasm` |
 | `vela disasm <file.vela>` | Disassemble compiled bytecode |

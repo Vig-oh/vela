@@ -2,6 +2,25 @@
 
 All notable changes to Vela are documented in this file.
 
+## [1.3.0] — 2026-12-30
+
+Blood-inspired content-hashed incremental caching (`~/.cache/vela/v1/f1/`) plus Phase 2A C99 runtime, FBIP codegen, and VM flat-locals speedups.
+
+### Added & Improved
+- **Incremental caching (`internal/cache`, `cmd/vela`):**
+  - External versioned cache at `~/.cache/vela/v1/f1/` (`VELA_CACHE_DIR` / `$XDG_CACHE_HOME/vela` overrides, atomic writes, automatic `CompilerID` invalidation, and oldest-first auto-pruning via `VELA_CACHE_MAX_MB`).
+  - Cached buckets for `check/` (using sound `ModuleInterfaceHash`), `test/` (skipping unchanged passing tests with `(cached)` output), `bc/` (`gob`-cached bytecode for both `vela run` and `vela test`), `rt/` (precompiled `vela_rt.o` with corrupt-object self-healing retry), and `native/` (whole-binary cache).
+  - Added `--no-cache` flag on `run`, `check`, `build`, and `test`, plus `vela cache stats`, `vela cache clear`, and `vela cache prune [--max-mb N] [--dry-run]`.
+  - **Build cache timings (`--release`):** `vs_rust.vela` cold `3,258ms` → edit (cached `vela_rt.o`) **`486ms`** → warm (cached `.bin`) **`10ms`**; `concurrent_wordfreq.vela` cold `4,099ms` → edit **`1,574ms`** → warm **`14ms`**; `vela test` cold `684ms` → warm **`85ms`**.
+- **C99 runtime & FBIP codegen (`runtime/c/src/vela_rt.{h,c}`, `internal/codegen/c/codegen.go`):**
+  - `static inline` `vela_retain`, `vela_release`, `vela_is_unique`, `vela_list_push_own`, and `vela_list_push_int_own` (zero cross-TU call overhead for primitives and unshared list pushes).
+  - Added `vela_concat_bytes_own`, `vela_map_insert_own`, and `vela_map_remove_own`, wired into `emitBlock` FBIP fast paths with `exprHasAssignTo` aliasing safety guards.
+  - Replaced double FNV-1a calls on primitive keys in `vela_hash` with `mix64` (splitmix64 mixer), shrank `VelaMap.buckets` to `int32_t *` with pre-allocation overflow guards, and added inline `VELA_INT` fast-path key comparison in `map_find_entry`.
+  - Fixed `vela_mark_shared` atomic read race, `vela_box_set` locked `shared` check, `vela_map_new` overflow ordering, and `vela_list_concat_own(xs, xs)` self-aliasing heap-buffer-overflow + `SIZE_MAX` guards.
+- **VM flat locals slab (`internal/bytecode/bytecode.go`, `internal/vm/{value,vm}.go`):**
+  - Added `HasCapturedLocals` tracking and flat `locals []Value` slab (`LocalsBase` on `Frame`, `Locals []Value` snapshot on `Continuation` for multi-shot isolation), cutting pure `fib(28)` allocations by **~16,860×** (`189 MB / 2,057,055 allocs` → **`126 KB / 122 allocs`**).
+  - Fixed an outer-effect-inside-resumed-continuation unwind bug (`unwound` flag in `runUntil`/`invokeContinuation` preventing a leaked `UnitVal()` and skipped `RetArm`).
+
 ## [1.2.0] — 2026-12-29
 
 Comprehensive correctness, performance, memory/concurrency hardening, type/effect soundness, and tooling release covering 49 audit findings across the runtime, compiler, VM, stdlib, formatter, LSP, docgen, REPL, and VS Code extension.

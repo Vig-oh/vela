@@ -162,6 +162,7 @@ type BuiltinFn struct {
 type Continuation struct {
 	Frames   []Frame
 	Stack    []Value
+	Locals   []Value
 	Handlers []HandlerFrame
 	Arms     map[string]*Closure
 	RetArm   *Closure
@@ -177,10 +178,11 @@ type HandlerFrame struct {
 
 // Frame is a single bytecode activation record.
 type Frame struct {
-	Closure *Closure
-	IP      int
-	Base    int // base index into VM value stack
-	Cells   []*Cell
+	Closure    *Closure
+	IP         int
+	Base       int // base index into VM value stack
+	LocalsBase int // base index into VM locals slab (used when Cells == nil)
+	Cells      []*Cell
 }
 
 // TaskScope tracks goroutines spawned inside a `scope s:` block.
@@ -273,21 +275,21 @@ func (ch *VChan) Close() {
 }
 
 // Constructors
-func UnitVal() Value                 { return Value{Kind: KindUnit} }
-func IntVal(n int64) Value           { return Value{Kind: KindInt, Int: n} }
-func FloatVal(f float64) Value       { return Value{Kind: KindFloat, Float: f} }
-func BoolVal(b bool) Value           { return Value{Kind: KindBool, Bool: b} }
-func CharVal(r rune) Value           { return Value{Kind: KindChar, Char: r} }
-func StrVal(s string) Value          { return Value{Kind: KindString, Str: s} }
-func ListVal(xs []Value) Value       { return Value{Kind: KindList, List: xs} }
+func UnitVal() Value           { return Value{Kind: KindUnit} }
+func IntVal(n int64) Value     { return Value{Kind: KindInt, Int: n} }
+func FloatVal(f float64) Value { return Value{Kind: KindFloat, Float: f} }
+func BoolVal(b bool) Value     { return Value{Kind: KindBool, Bool: b} }
+func CharVal(r rune) Value     { return Value{Kind: KindChar, Char: r} }
+func StrVal(s string) Value    { return Value{Kind: KindString, Str: s} }
+func ListVal(xs []Value) Value { return Value{Kind: KindList, List: xs} }
 func ListValWithCap(xs []Value) Value {
 	var frontier atomic.Int64
 	frontier.Store(int64(len(xs)))
 	return Value{Kind: KindList, List: xs, listClaimed: &frontier}
 }
-func MapVal(m *VMap) Value           { return Value{Kind: KindMap, Map: m} }
-func TupleVal(xs []Value) Value      { return Value{Kind: KindTuple, Tuple: xs} }
-func ClosureVal(c *Closure) Value    { return Value{Kind: KindClosure, Closure: c} }
+func MapVal(m *VMap) Value        { return Value{Kind: KindMap, Map: m} }
+func TupleVal(xs []Value) Value   { return Value{Kind: KindTuple, Tuple: xs} }
+func ClosureVal(c *Closure) Value { return Value{Kind: KindClosure, Closure: c} }
 func CtorVal(tag string, fields ...Value) Value {
 	return Value{Kind: KindCtor, Ctor: &VCtor{Tag: tag, Fields: fields}}
 }

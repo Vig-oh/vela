@@ -11,14 +11,17 @@ package cgen
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"vela/internal/ast"
+	"vela/internal/cache"
 	"vela/internal/diag"
 	"vela/internal/resolve"
 	"vela/internal/typecheck"
@@ -32,6 +35,8 @@ type BuildOptions struct {
 	Release  bool
 	Sanitize bool // enables -g -fsanitize=address,undefined
 	KeepC    string
+	CacheDir string // optional cache root override (empty uses default ~/.cache/vela)
+	NoCache  bool   // disables reading/writing rt/ and native/ caches
 }
 
 type localVar struct {
@@ -299,28 +304,48 @@ func EmitC(prog *resolve.Program, checked *typecheck.CheckResult, release bool, 
 	return out.String(), nil
 }
 
+var (
+	gccVerOnce sync.Once
+	gccVerStr  string
+)
+
+func gccVersion() string {
+	gccVerOnce.Do(func() {
+		out, err := exec.Command("gcc", "--version").Output()
+		if err != nil {
+			gccVerStr = "unknown"
+			return
+		}
+		line := strings.TrimSpace(string(out))
+		if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		gccVerStr = line
+	})
+	return gccVerStr
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 // Build compiles a Vela program to a native executable using GCC.
 func Build(prog *resolve.Program, checked *typecheck.CheckResult, opts BuildOptions, diags *diag.Bag) error {
 	cSrc, err := EmitC(prog, checked, opts.Release, diags)
 	if err != nil {
-		return err
-	}
-	tmpDir, err := os.MkdirTemp("", "vela_build_*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	rtH := filepath.Join(tmpDir, "vela_rt.h")
-	rtC := filepath.Join(tmpDir, "vela_rt.c")
-	mainC := filepath.Join(tmpDir, "main.c")
-	if err := os.WriteFile(rtH, []byte(crt.Header), 0644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(rtC, []byte(crt.Source), 0644); err != nil {
-		return err
-	}
-	if err := os.WriteFile(mainC, []byte(cSrc), 0644); err != nil {
 		return err
 	}
 	if opts.KeepC != "" {
@@ -331,20 +356,109 @@ func Build(prog *resolve.Program, checked *typecheck.CheckResult, opts BuildOpti
 	if outPath == "" {
 		outPath = strings.TrimSuffix(filepath.Base(prog.Entry.File.Name), ".vela")
 	}
-	args := []string{"-std=c99", "-I" + tmpDir}
-	if opts.Sanitize {
-		args = append(args, "-g", "-O1", "-DVELA_TRACK_ALLOCS", "-fsanitize=address,undefined", "-fno-omit-frame-pointer")
-	} else if opts.Release {
-		args = append(args, "-O3", "-DVELA_RELEASE", "-DNDEBUG")
-	} else {
-		args = append(args, "-O2", "-DVELA_TRACK_ALLOCS")
-	}
-	args = append(args, mainC, rtC, "-pthread", "-lm", "-o", outPath)
 
-	cmd := exec.Command("gcc", args...)
-	output, err := cmd.CombinedOutput()
+	var modeFlags []string
+	if opts.Sanitize {
+		modeFlags = []string{"-g", "-O1", "-DVELA_TRACK_ALLOCS", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"}
+	} else if opts.Release {
+		modeFlags = []string{"-O3", "-DVELA_RELEASE", "-DNDEBUG"}
+	} else {
+		modeFlags = []string{"-O2", "-DVELA_TRACK_ALLOCS"}
+	}
+	flagsStr := strings.Join(append([]string{"-std=c99"}, modeFlags...), " ")
+
+	var store *cache.Store
+	var rtKey, buildKey string
+	if !opts.NoCache {
+		if s, err := cache.Open(opts.CacheDir); err == nil {
+			store = s
+			rtKey = cache.RuntimeKey(gccVersion(), flagsStr)
+			buildKey = cache.NativeBuildKey(cSrc, rtKey, flagsStr)
+			if store.LoadNativeBin(buildKey, outPath) {
+				return nil
+			}
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "vela_build_*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	rtH := filepath.Join(tmpDir, "vela_rt.h")
+	mainC := filepath.Join(tmpDir, "main.c")
+	if err := os.WriteFile(rtH, []byte(crt.Header), 0644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(mainC, []byte(cSrc), 0644); err != nil {
+		return err
+	}
+
+	tmpRT := filepath.Join(tmpDir, "vela_rt.o")
+	compileRT := func() error {
+		rtC := filepath.Join(tmpDir, "vela_rt.c")
+		if err := os.WriteFile(rtC, []byte(crt.Source), 0644); err != nil {
+			return err
+		}
+		rtArgs := append([]string{"-std=c99", "-I" + tmpDir}, modeFlags...)
+		rtArgs = append(rtArgs, "-c", rtC, "-o", tmpRT)
+		rtCmd := exec.Command("gcc", rtArgs...)
+		if output, err := rtCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("gcc runtime failed: %v\n%s", err, string(output))
+		}
+		return nil
+	}
+
+	rtInput := ""
+	usedCachedRT := false
+	if store != nil {
+		if cachedRT, ok := store.LoadRuntimeObj(rtKey); ok {
+			// Copy into tmpDir so concurrent `vela cache clear`/`prune` cannot race with gcc.
+			if err := copyFile(cachedRT, tmpRT); err == nil {
+				rtInput = tmpRT
+				usedCachedRT = true
+			}
+		}
+		if rtInput == "" {
+			if err := compileRT(); err != nil {
+				return err
+			}
+			_, _ = store.SaveRuntimeObj(rtKey, tmpRT)
+			rtInput = tmpRT
+		}
+	} else {
+		rtC := filepath.Join(tmpDir, "vela_rt.c")
+		if err := os.WriteFile(rtC, []byte(crt.Source), 0644); err != nil {
+			return err
+		}
+		rtInput = rtC
+	}
+
+	linkWith := func(rtPath string) ([]byte, error) {
+		args := append([]string{"-std=c99", "-I" + tmpDir}, modeFlags...)
+		args = append(args, mainC, rtPath, "-pthread", "-lm", "-o", outPath)
+		return exec.Command("gcc", args...).CombinedOutput()
+	}
+
+	output, err := linkWith(rtInput)
+	if err != nil && usedCachedRT {
+		// Treat a potentially corrupt cached vela_rt.o as a cache miss and rebuild it once.
+		if rtErr := compileRT(); rtErr == nil {
+			if retryOut, retryErr := linkWith(tmpRT); retryErr == nil {
+				_, _ = store.SaveRuntimeObj(rtKey, tmpRT)
+				output, err = retryOut, nil
+			} else {
+				output, err = retryOut, retryErr
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("gcc failed: %v\n%s", err, string(output))
+	}
+	if store != nil {
+		_ = store.SaveNativeBin(buildKey, outPath)
+		store.MaybePrune()
 	}
 	return nil
 }
@@ -1170,37 +1284,43 @@ func (g *generator) emitBlock(sb *strings.Builder, b *ast.BlockExpr) string {
 				continue
 			}
 			// Perceus-style FBIP move fast paths for unboxed locals (`rc == 1` in-place reuse).
+			// Guard against RHS subexpressions that reassign s.Target so left-to-right receiver
+			// evaluation order matches the VM without risking use-after-free of `_old`.
 			if s.Op == "=" && !lv.isBoxed {
 				if call, isCall := s.Value.(*ast.CallExpr); isCall {
 					if fe, isFe := call.Callee.(*ast.FieldExpr); isFe {
 						if id, isID := fe.Obj.(*ast.IdentExpr); isID && id.Name == s.Target {
 							switch {
-							case fe.Field == "push" && len(call.Args) == 1:
+							case fe.Field == "push" && len(call.Args) == 1 && !call.Args[0].Spread && g.isConType(fe.Obj, "List") && !exprHasAssignTo(call.Args[0].Value, s.Target):
 								g.pushTemps()
 								argExpr := g.emitExpr(sb, call.Args[0].Value)
-								fmt.Fprintf(sb, "    { VelaVal _old = %s; VelaVal _nv = vela_list_push(_old, %s); vela_release(_old); %s = _nv; }\n", lv.cName, argExpr, lv.cName)
+								if g.isConType(call.Args[0].Value, "Int") {
+									fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_list_push_int_own(_old, (%s).as.i); }\n", lv.cName, lv.cName, argExpr)
+								} else {
+									fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_list_push_own(_old, %s); }\n", lv.cName, lv.cName, argExpr)
+								}
 								g.popReleaseTemps(sb)
 								last = "vela_unit()"
 								continue
-							case fe.Field == "concat" && len(call.Args) == 1:
+							case fe.Field == "concat" && len(call.Args) == 1 && !call.Args[0].Spread && g.isConType(fe.Obj, "List") && !exprHasAssignTo(call.Args[0].Value, s.Target):
 								g.pushTemps()
 								argExpr := g.emitExpr(sb, call.Args[0].Value)
 								fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_list_concat_own(_old, %s); }\n", lv.cName, lv.cName, argExpr)
 								g.popReleaseTemps(sb)
 								last = "vela_unit()"
 								continue
-							case fe.Field == "insert" && len(call.Args) == 2:
+							case fe.Field == "insert" && len(call.Args) == 2 && !call.Args[0].Spread && !call.Args[1].Spread && g.isConType(fe.Obj, "Map") && !exprHasAssignTo(call.Args[0].Value, s.Target) && !exprHasAssignTo(call.Args[1].Value, s.Target):
 								g.pushTemps()
 								kExpr := g.emitExpr(sb, call.Args[0].Value)
 								vExpr := g.emitExpr(sb, call.Args[1].Value)
-								fmt.Fprintf(sb, "    { VelaVal _old = %s; VelaVal _nv = vela_map_insert(_old, %s, %s); vela_release(_old); %s = _nv; }\n", lv.cName, kExpr, vExpr, lv.cName)
+								fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_map_insert_own(_old, %s, %s); }\n", lv.cName, lv.cName, kExpr, vExpr)
 								g.popReleaseTemps(sb)
 								last = "vela_unit()"
 								continue
-							case fe.Field == "remove" && len(call.Args) == 1:
+							case fe.Field == "remove" && len(call.Args) == 1 && !call.Args[0].Spread && g.isConType(fe.Obj, "Map") && !exprHasAssignTo(call.Args[0].Value, s.Target):
 								g.pushTemps()
 								kExpr := g.emitExpr(sb, call.Args[0].Value)
-								fmt.Fprintf(sb, "    { VelaVal _old = %s; VelaVal _nv = vela_map_remove(_old, %s); vela_release(_old); %s = _nv; }\n", lv.cName, kExpr, lv.cName)
+								fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_map_remove_own(_old, %s); }\n", lv.cName, lv.cName, kExpr)
 								g.popReleaseTemps(sb)
 								last = "vela_unit()"
 								continue
@@ -1209,16 +1329,13 @@ func (g *generator) emitBlock(sb *strings.Builder, b *ast.BlockExpr) string {
 					}
 				}
 				if bin, isBin := s.Value.(*ast.BinaryExpr); isBin && bin.Op == "+" {
-					if id, isID := bin.Left.(*ast.IdentExpr); isID && id.Name == s.Target {
-						isStr := false
-						if g.checked != nil {
-							if ty, ok := g.checked.ExprTypes[bin]; ok {
-								if con, ok := types.Prune(ty).(*types.Con); ok && con.Name == "String" {
-									isStr = true
-								}
-							}
+					if id, isID := bin.Left.(*ast.IdentExpr); isID && id.Name == s.Target && g.isConType(bin, "String") {
+						if lit, isLit := bin.Right.(*ast.StringLit); isLit {
+							fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_concat_bytes_own(_old, %s, (size_t)%d); }\n", lv.cName, lv.cName, cStr(lit.Value), len(lit.Value))
+							last = "vela_unit()"
+							continue
 						}
-						if isStr {
+						if !exprHasAssignTo(bin.Right, s.Target) {
 							g.pushTemps()
 							rhsExpr := g.emitExpr(sb, bin.Right)
 							fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_concat_own(_old, %s); }\n", lv.cName, lv.cName, rhsExpr)
@@ -1229,16 +1346,13 @@ func (g *generator) emitBlock(sb *strings.Builder, b *ast.BlockExpr) string {
 					}
 				}
 			}
-			if s.Op == "+=" && !lv.isBoxed {
-				isStr := false
-				if g.checked != nil {
-					if ty, ok := g.checked.ExprTypes[s.Value]; ok {
-						if con, ok := types.Prune(ty).(*types.Con); ok && con.Name == "String" {
-							isStr = true
-						}
-					}
+			if s.Op == "+=" && !lv.isBoxed && g.isConType(s.Value, "String") {
+				if lit, isLit := s.Value.(*ast.StringLit); isLit {
+					fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_concat_bytes_own(_old, %s, (size_t)%d); }\n", lv.cName, lv.cName, cStr(lit.Value), len(lit.Value))
+					last = "vela_unit()"
+					continue
 				}
-				if isStr {
+				if !exprHasAssignTo(s.Value, s.Target) {
 					g.pushTemps()
 					rhsExpr := g.emitExpr(sb, s.Value)
 					fmt.Fprintf(sb, "    { VelaVal _old = %s; %s = vela_concat_own(_old, %s); }\n", lv.cName, lv.cName, rhsExpr)
@@ -1248,15 +1362,21 @@ func (g *generator) emitBlock(sb *strings.Builder, b *ast.BlockExpr) string {
 				}
 			}
 			g.pushTemps()
+			var cur string
+			if s.Op != "=" {
+				if lv.isBoxed {
+					cur = g.track(sb, fmt.Sprintf("vela_box_get(%s)", lv.cName))
+				} else if exprHasAssignTo(s.Value, s.Target) {
+					cur = g.track(sb, fmt.Sprintf("vela_retain(%s)", lv.cName))
+				} else {
+					cur = lv.cName
+				}
+			}
 			v := g.emitExpr(sb, s.Value)
 			var nv string
 			if s.Op == "=" {
 				nv = g.track(sb, fmt.Sprintf("vela_retain(%s)", v))
 			} else {
-				cur := lv.cName
-				if lv.isBoxed {
-					cur = g.track(sb, fmt.Sprintf("vela_box_get(%s)", lv.cName))
-				}
 				switch s.Op {
 				case "+=":
 					nv = g.track(sb, fmt.Sprintf("vela_add(%s, %s)", cur, v))
@@ -2310,6 +2430,123 @@ func isBuiltinMethodType(name string) bool {
 	return false
 }
 
+func (g *generator) isConType(e ast.Expr, name string) bool {
+	if g.checked == nil || e == nil {
+		return false
+	}
+	ty, ok := g.checked.ExprTypes[e]
+	if !ok {
+		return false
+	}
+	con, ok := types.Prune(ty).(*types.Con)
+	return ok && con.Name == name
+}
+
+func stmtHasAssignTo(st ast.Stmt, name string) bool {
+	if st == nil {
+		return false
+	}
+	switch s := st.(type) {
+	case *ast.LetStmt:
+		return exprHasAssignTo(s.Value, name)
+	case *ast.AssignStmt:
+		return s.Target == name || exprHasAssignTo(s.Value, name)
+	case *ast.ForStmt:
+		return exprHasAssignTo(s.Iter, name) || exprHasAssignTo(s.Body, name)
+	case *ast.WhileStmt:
+		return exprHasAssignTo(s.Cond, name) || exprHasAssignTo(s.Body, name)
+	case *ast.ExprStmt:
+		return exprHasAssignTo(s.Expr, name)
+	}
+	return false
+}
+
+func exprHasAssignTo(ex ast.Expr, name string) bool {
+	if ex == nil {
+		return false
+	}
+	switch e := ex.(type) {
+	case *ast.BlockExpr:
+		for _, st := range e.Stmts {
+			if stmtHasAssignTo(st, name) {
+				return true
+			}
+		}
+	case *ast.InterpStringExpr:
+		for _, p := range e.Parts {
+			if p.IsExpr && exprHasAssignTo(p.Expr, name) {
+				return true
+			}
+		}
+	case *ast.ListExpr:
+		for _, el := range e.Elems {
+			if exprHasAssignTo(el, name) {
+				return true
+			}
+		}
+	case *ast.MapExpr:
+		for _, ent := range e.Entries {
+			if exprHasAssignTo(ent.Key, name) || exprHasAssignTo(ent.Value, name) {
+				return true
+			}
+		}
+	case *ast.TupleExpr:
+		for _, el := range e.Elems {
+			if exprHasAssignTo(el, name) {
+				return true
+			}
+		}
+	case *ast.UnaryExpr:
+		return exprHasAssignTo(e.Expr, name)
+	case *ast.BinaryExpr:
+		return exprHasAssignTo(e.Left, name) || exprHasAssignTo(e.Right, name)
+	case *ast.CallExpr:
+		if exprHasAssignTo(e.Callee, name) {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprHasAssignTo(a.Value, name) {
+				return true
+			}
+		}
+	case *ast.FieldExpr:
+		return exprHasAssignTo(e.Obj, name)
+	case *ast.IndexExpr:
+		return exprHasAssignTo(e.Obj, name) || exprHasAssignTo(e.Index, name)
+	case *ast.TryExpr:
+		return exprHasAssignTo(e.Expr, name)
+	case *ast.ReturnExpr:
+		return exprHasAssignTo(e.Value, name)
+	case *ast.BreakExpr:
+		return exprHasAssignTo(e.Value, name)
+	case *ast.LambdaExpr:
+		return exprHasAssignTo(e.Body, name)
+	case *ast.IfExpr:
+		return exprHasAssignTo(e.Cond, name) || exprHasAssignTo(e.Then, name) || exprHasAssignTo(e.Else, name)
+	case *ast.MatchExpr:
+		if exprHasAssignTo(e.Scrutinee, name) {
+			return true
+		}
+		for _, arm := range e.Arms {
+			if exprHasAssignTo(arm.Guard, name) || exprHasAssignTo(arm.Body, name) {
+				return true
+			}
+		}
+	case *ast.HandleExpr:
+		if exprHasAssignTo(e.Expr, name) {
+			return true
+		}
+		for _, arm := range e.Arms {
+			if exprHasAssignTo(arm.Body, name) {
+				return true
+			}
+		}
+	case *ast.ScopeExpr:
+		return exprHasAssignTo(e.Body, name)
+	}
+	return false
+}
+
 func (g *generator) canonicalTag(name string) string {
 	if strings.Contains(name, ".") {
 		return name
@@ -2379,8 +2616,9 @@ func cStr(s string) string {
 		case '\t':
 			sb.WriteString("\\t")
 		case '?':
-			// Prevent C99 trigraph sequences like ??( inside string literals.
-			if i+1 < len(s) && s[i+1] == '?' {
+			// Prevent C99 trigraph sequences (replaced in translation phase 1, before
+			// escape processing) by ensuring no two consecutive '?' appear in output.
+			if i > 0 && s[i-1] == '?' {
 				sb.WriteString("\\?")
 			} else {
 				sb.WriteByte('?')

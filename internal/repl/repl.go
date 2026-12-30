@@ -32,7 +32,7 @@ func Run(in io.Reader, out io.Writer) error {
 	preloaded := map[string]vm.Value{}
 	color := diag.UseColor()
 
-	fmt.Fprintln(out, "Vela 1.2.0 REPL — type :help for commands, :quit to exit")
+	fmt.Fprintln(out, "Vela 1.3.0 REPL — type :help for commands, :quit to exit")
 	for {
 		fmt.Fprint(out, "vela> ")
 		if !scanner.Scan() {

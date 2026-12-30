@@ -86,7 +86,7 @@ struct VelaMap {
     size_t        entry_len;  /* total slots used in entries[] (insertion order) */
     size_t        cap;        /* allocated capacity of entries[] */
     VelaMapEntry *entries;
-    int64_t      *buckets;    /* 0 = empty, -1 = tombstone, >0 = index+1 in entries[] */
+    int32_t      *buckets;    /* 0 = empty, -1 = tombstone, >0 = index+1 in entries[] */
     size_t        bucket_cap; /* power of 2 */
     size_t        bucket_used;
 };
@@ -192,8 +192,42 @@ VelaVal vela_box_get(VelaVal box);
 void    vela_box_set(VelaVal box, VelaVal val);
 
 /* --- Reference Counting & FBIP Reuse --- */
-VelaVal vela_retain(VelaVal v);
-void    vela_release(VelaVal v);
+void    vela_free_obj(VelaObj *o);
+
+static inline VelaVal vela_retain(VelaVal v) {
+    if (v.kind >= VELA_STR && v.as.obj) {
+        VelaObj *o = v.as.obj;
+        if (__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&o->rc, __ATOMIC_RELAXED) < 0) return v; /* immortal static literal */
+            __atomic_add_fetch(&o->rc, 1, __ATOMIC_RELAXED);
+        } else {
+            if (o->rc < 0) return v; /* immortal static literal */
+            o->rc++;
+        }
+    }
+    return v;
+}
+
+static inline void vela_release(VelaVal v) {
+    if (v.kind < VELA_STR || !v.as.obj) return;
+    VelaObj *o = v.as.obj;
+    int64_t next;
+    if (__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&o->rc, __ATOMIC_RELAXED) < 0) return; /* immortal static literal */
+        next = __atomic_sub_fetch(&o->rc, 1, __ATOMIC_ACQ_REL);
+    } else {
+        if (o->rc < 0) return; /* immortal static literal */
+        next = --o->rc;
+    }
+    if (next == 0) {
+        vela_free_obj(o);
+    }
+}
+
+static inline bool vela_is_unique(VelaObj *o) {
+    return o && !__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE) && o->rc == 1;
+}
+
 void    vela_mark_shared(VelaVal v);
 void    vela_rt_init(int argc, char **argv);
 void    vela_rt_shutdown(void);
@@ -211,9 +245,30 @@ bool    vela_eq(VelaVal a, VelaVal b);
 int     vela_cmp(VelaVal a, VelaVal b);
 VelaVal vela_concat(VelaVal a, VelaVal b);
 VelaVal vela_concat_own(VelaVal a, VelaVal b); /* takes ownership of a for in-place append when rc==1 */
+VelaVal vela_concat_bytes_own(VelaVal a, const char *s, size_t n); /* takes ownership of a; s must not alias a's buffer */
 VelaVal vela_range(int64_t a, int64_t b, bool inclusive);
 
 VelaVal vela_list_push(VelaVal list, VelaVal elem); /* FBIP in-place reuse when rc==1 */
+VelaVal vela_list_push_own_slow(VelaVal list, VelaVal elem); /* takes ownership of list; slow path */
+
+static inline VelaVal vela_list_push_own(VelaVal list, VelaVal elem) {
+    VelaList *l = (VelaList *)list.as.obj;
+    if (vela_is_unique(list.as.obj) && l->len < l->cap) {
+        l->items[l->len++] = vela_retain(elem);
+        return list;
+    }
+    return vela_list_push_own_slow(list, elem);
+}
+
+static inline VelaVal vela_list_push_int_own(VelaVal list, int64_t x) {
+    VelaList *l = (VelaList *)list.as.obj;
+    if (vela_is_unique(list.as.obj) && l->len < l->cap) {
+        l->items[l->len++] = vela_int(x);
+        return list;
+    }
+    return vela_list_push_own_slow(list, vela_int(x));
+}
+
 VelaVal vela_list_pop(VelaVal list);
 VelaVal vela_list_get_opt(VelaVal list, int64_t idx);
 VelaVal vela_list_concat(VelaVal a, VelaVal b);
@@ -228,8 +283,10 @@ VelaVal vela_list_fold(VelaVal list, VelaVal init, VelaVal fn);
 VelaVal vela_list_sum(VelaVal list);
 
 VelaVal vela_map_insert(VelaVal map, VelaVal key, VelaVal val); /* FBIP reuse when rc==1 */
+VelaVal vela_map_insert_own(VelaVal map, VelaVal key, VelaVal val); /* takes ownership of map */
 VelaVal vela_map_get(VelaVal map, VelaVal key);
 VelaVal vela_map_remove(VelaVal map, VelaVal key);
+VelaVal vela_map_remove_own(VelaVal map, VelaVal key); /* takes ownership of map */
 VelaVal vela_map_contains(VelaVal map, VelaVal key);
 VelaVal vela_map_keys(VelaVal map);
 VelaVal vela_map_values(VelaVal map);

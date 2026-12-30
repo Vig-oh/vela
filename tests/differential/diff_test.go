@@ -288,3 +288,332 @@ fn main():
 		t.Fatalf("expected native integer overflow panic, got err=%v out=%s", err, string(out))
 	}
 }
+
+func phase2ACases() []struct {
+	name string
+	src  string
+} {
+	return []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "list_push_int_aliasing",
+			src: `fn sum_len(xs: List[Int]) -> Int:
+    xs.len() * 10 + (xs.get(0) ?? 0)
+
+fn main():
+    let mut xs: List[Int] = []
+    for i in 0..20:
+        xs = xs.push(i)
+    xs = xs.push(xs.len())
+    xs = xs.push(sum_len(xs))
+    let snap = xs
+    xs = xs.push(999)
+    println("xs_len={xs.len()}, snap_len={snap.len()}")
+    println("xs_last={xs.get(xs.len() - 1) ?? -1}")
+    println("snap_last={snap.get(snap.len() - 1) ?? -1}")
+    println("xs_20={xs.get(20) ?? -1}, xs_21={xs.get(21) ?? -1}")
+`,
+		},
+		{
+			name: "list_push_non_int_and_generic",
+			src: `fn push_twice[T](init: List[T], a: T, b: T) -> List[T]:
+    let mut xs = init
+    xs = xs.push(a)
+    xs = xs.push(b)
+    xs
+
+fn main():
+    let mut ss: List[String] = []
+    ss = ss.push("one")
+    ss = ss.push(to_string(ss.len()))
+    let snap = ss
+    ss = ss.push("three")
+    println("ss={ss.len()}:{ss.join(",")}")
+    println("snap={snap.len()}:{snap.join(",")}")
+    let gs = push_twice([], 10, 20)
+    println("gs={gs.len()}:{gs.get(0) ?? -1},{gs.get(1) ?? -1}")
+    let gs2 = push_twice(["x"], "y", "z")
+    println("gs2={gs2.join("-")}")
+`,
+		},
+		{
+			name: "map_insert_remove_aliasing",
+			src: `fn next_val(m: Map[Int, Int]) -> Int:
+    m.len() * 100
+
+fn main():
+    let mut m: Map[Int, Int] = {}
+    for i in 0..32:
+        m = m.insert(i, i * 2)
+    m = m.insert(m.len(), next_val(m))
+    m = m.insert(2, 222)
+    let snap = m
+    m = m.insert(100, 1000)
+    m = m.remove(0)
+    m = m.remove(1)
+    m = m.remove(m.len())
+    m = m.remove(9999)
+    m = m.insert(0, 42)
+    println("m_len={m.len()}, snap_len={snap.len()}")
+    println("m_0={m.get(0) ?? -1}, snap_0={snap.get(0) ?? -1}")
+    println("m_1={m.get(1) ?? -1}, snap_1={snap.get(1) ?? -1}")
+    println("m_2={m.get(2) ?? -1}, m_32={m.get(32) ?? -1}")
+    println("m_100={m.get(100) ?? -1}, snap_100={snap.get(100) ?? -1}")
+`,
+		},
+		{
+			name: "map_string_keys_tombstones",
+			src: `fn main():
+    let mut m: Map[String, Int] = {}
+    for i in 0..25:
+        m = m.insert("k{i}", i)
+    for i in 0..20:
+        m = m.remove("k{i}")
+    m = m.remove("missing")
+    m = m.insert("k5", 500)
+    m = m.insert("čćđ", 77)
+    println("len={m.len()}, k5={m.get("k5") ?? -1}, k24={m.get("k24") ?? -1}, utf={m.get("čćđ") ?? -1}, k0={m.get("k0") ?? -1}")
+`,
+		},
+		{
+			name: "str_concat_bytes_nul_utf8",
+			src: `fn dump_bytes(label: String, s: String):
+    let mut out = "{label}:len={s.len()}:bytes="
+    for i in 0..s.len():
+        if i > 0:
+            out += ","
+        out += to_string(s.byte_at(i))
+    println(out)
+
+fn main():
+    let mut s = ""
+    s = s + ""
+    s += ""
+    s = s + "a\0b"
+    s += "čćđšž"
+    s = s + "\0\x07\x7f??(???(??/end"
+    s += "\u{1f600}"
+    let snap = s
+    s = s + "!"
+    dump_bytes("snap", snap)
+    dump_bytes("s", s)
+    let expected = "a\0bčćđšž\0\x07\x7f??(???(??/end\u{1f600}"
+    println("eq={snap == expected}, chars={snap.chars().len()}, neq={s == snap}")
+`,
+		},
+		{
+			name: "custom_impl_push_insert_remove",
+			src: `type Acc:
+    total: Int
+
+impl Acc:
+    fn push(self, x: Int) -> Acc = Acc(total: self.total + x)
+    fn insert(self, k: Int, v: Int) -> Acc = Acc(total: self.total + k * 10 + v)
+    fn remove(self, k: Int) -> Acc = Acc(total: self.total - k)
+
+fn main():
+    let mut a = Acc(total: 1)
+    a = a.push(5)
+    a = a.insert(2, 3)
+    a = a.remove(4)
+    println("acc={a.total}")
+`,
+		},
+		{
+			name: "fbip_self_concat_and_mutate_recv",
+			src: `fn main():
+    let mut xs: List[Int] = [1, 2, 3]
+    xs = xs.concat(xs)
+    println("lc={xs.join(",")}")
+
+    let mut xs2: List[Int] = [1, 2]
+    xs2 = xs2.push(if true:
+        xs2 = [10, 20, 30]
+        99
+    else:
+        0
+    )
+    println("pm={xs2.join(",")}")
+
+    let mut xs3: List[Int] = [1, 2]
+    xs3 = xs3.concat(if true:
+        xs3 = [10, 20, 30]
+        [99]
+    else:
+        []
+    )
+    println("cm={xs3.join(",")}")
+
+    let mut m: Map[Int, Int] = {1: 10}
+    m = m.insert(if true:
+        m = {2: 20}
+        3
+    else:
+        0
+    , if true:
+        m = m.insert(4, 40)
+        30
+    else:
+        0
+    )
+    println("mi={m.len()}:{m.get(1) ?? -1},{m.get(2) ?? -1},{m.get(3) ?? -1},{m.get(4) ?? -1}")
+
+    let mut m2: Map[Int, Int] = {1: 10, 2: 20}
+    m2 = m2.remove(if true:
+        m2 = {2: 200, 3: 300}
+        2
+    else:
+        0
+    )
+    println("mr={m2.len()}:{m2.get(1) ?? -1},{m2.get(2) ?? -1},{m2.get(3) ?? -1}")
+
+    let mut s = "ab"
+    s = s + s
+    s += s
+    println("ss={s}")
+
+    let mut s2 = "hello"
+    s2 = s2 + (if true:
+        s2 = "world"
+        "!"
+    else:
+        ""
+    )
+    let mut s3 = "hello"
+    s3 += (if true:
+        s3 = "world"
+        "!"
+    else:
+        ""
+    )
+    let mut x = 10
+    x += (if true:
+        x = 100
+        5
+    else:
+        0
+    )
+    println("sm={s2},{s3},{x}")
+`,
+		},
+		{
+			name: "str_concat_trigraph_octal_high_bytes",
+			src: `fn dump(label: String, s: String):
+    let mut out = "{label}:{s.len()}:"
+    for i in 0..s.len():
+        if i > 0:
+            out += ","
+        out += to_string(s.byte_at(i))
+    println(out)
+
+fn main():
+    let mut s = ""
+    s = s + "\\??("
+    s += "\x000\x007\x009"
+    s = s + "??=??/??'??(??)??!??<??>??-"
+    s += "a\0b\x7f\x01\x80\xff"
+    dump("esc", s)
+`,
+		},
+	}
+}
+
+func TestDifferentialPhase2AFastPaths(t *testing.T) {
+	for _, tc := range phase2ACases() {
+		t.Run(tc.name, func(t *testing.T) {
+			runBothInline(t, tc.name, tc.src)
+		})
+	}
+}
+
+func emitCFromSrc(t *testing.T, name, src string) string {
+	t.Helper()
+	tmp := filepath.Join(t.TempDir(), name+".vela")
+	if err := os.WriteFile(tmp, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var bag diag.Bag
+	prog := resolve.LoadFile(tmp, &bag)
+	if bag.HasErrors() {
+		t.Fatalf("%s parse/resolve error:\n%s", name, bag.RenderAll(false))
+	}
+	checked := typecheck.Check(prog, &bag)
+	if bag.HasErrors() {
+		t.Fatalf("%s typecheck error:\n%s", name, bag.RenderAll(false))
+	}
+	var cBag diag.Bag
+	cSrc, err := cgen.EmitC(prog, checked, false, &cBag)
+	if err != nil {
+		t.Fatalf("%s EmitC failed: %v\n%s", name, err, cBag.RenderAll(false))
+	}
+	return cSrc
+}
+
+func TestEmitCPhase2AFastPaths(t *testing.T) {
+	cList := emitCFromSrc(t, "fast_list", `fn push_gen[T](init: List[T], x: T) -> List[T]:
+    let mut xs = init
+    xs = xs.push(x)
+    xs
+
+fn main():
+    let mut ints: List[Int] = []
+    ints = ints.push(1)
+    ints = ints.push(ints.len())
+    let mut strs: List[String] = []
+    strs = strs.push("a")
+    let _ = push_gen([], 1)
+    println("{ints.len()},{strs.len()}")
+`)
+	if !strings.Contains(cList, "vela_list_push_int_own(") {
+		t.Fatalf("expected vela_list_push_int_own in generated C")
+	}
+	if !strings.Contains(cList, "vela_list_push_own(") {
+		t.Fatalf("expected vela_list_push_own in generated C")
+	}
+
+	cMap := emitCFromSrc(t, "fast_map", `fn main():
+    let mut m: Map[Int, Int] = {}
+    m = m.insert(1, 2)
+    m = m.remove(1)
+    println(m.len())
+`)
+	if !strings.Contains(cMap, "vela_map_insert_own(") || !strings.Contains(cMap, "vela_map_remove_own(") {
+		t.Fatalf("expected vela_map_insert_own and vela_map_remove_own in generated C")
+	}
+
+	cStr := emitCFromSrc(t, "fast_str", `fn main():
+    let mut s = ""
+    s = s + "a\0č"
+    s += "b"
+    println(s.len())
+`)
+	if strings.Count(cStr, "vela_concat_bytes_own(") < 2 {
+		t.Fatalf("expected at least 2 vela_concat_bytes_own calls in generated C")
+	}
+	if !strings.Contains(cStr, `(size_t)4`) {
+		t.Fatalf("expected exact UTF-8 byte length (size_t)4 for \"a\\0č\" in generated C")
+	}
+
+	cCustom := emitCFromSrc(t, "custom_impl", `type Acc:
+    total: Int
+
+impl Acc:
+    fn push(self, x: Int) -> Acc = Acc(total: self.total + x)
+    fn insert(self, k: Int, v: Int) -> Acc = Acc(total: self.total + k + v)
+    fn remove(self, k: Int) -> Acc = Acc(total: self.total - k)
+
+fn main():
+    let mut a = Acc(total: 0)
+    a = a.push(1)
+    a = a.insert(2, 3)
+    a = a.remove(1)
+    println(a.total)
+`)
+	for _, bad := range []string{"vela_list_push_int_own(", "vela_list_push_own(", "vela_map_insert_own(", "vela_map_remove_own("} {
+		if strings.Contains(cCustom, bad) {
+			t.Fatalf("custom impl method unexpectedly lowered to %s", bad)
+		}
+	}
+}

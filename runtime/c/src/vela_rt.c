@@ -48,11 +48,14 @@ static void obj_init(VelaObj *o, uint8_t kind) {
 static uint64_t vela_rng_seed_seq = 0;
 static _Thread_local uint64_t vela_rng_state = 0;
 
+static inline uint64_t mix64(uint64_t x) {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
 static uint64_t vela_splitmix64(uint64_t *x) {
-    uint64_t z = (*x += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
+    return mix64(*x += 0x9e3779b97f4a7c15ULL);
 }
 
 static uint64_t vela_next_u64(void) {
@@ -101,20 +104,7 @@ int64_t vela_rt_live_allocs(void) {
 #endif
 }
 
-VelaVal vela_retain(VelaVal v) {
-    if (v.kind >= VELA_STR && v.as.obj) {
-        VelaObj *o = v.as.obj;
-        if (o->rc < 0) return v; /* immortal static literal */
-        if (__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE)) {
-            __atomic_add_fetch(&o->rc, 1, __ATOMIC_RELAXED);
-        } else {
-            o->rc++;
-        }
-    }
-    return v;
-}
-
-static void vela_free_obj(VelaObj *o) {
+void vela_free_obj(VelaObj *o) {
 #ifdef VELA_TRACK_ALLOCS
     __atomic_sub_fetch(&vela_live_count, 1, __ATOMIC_RELAXED);
 #endif
@@ -214,25 +204,11 @@ static void vela_free_obj(VelaObj *o) {
     }
 }
 
-void vela_release(VelaVal v) {
-    if (v.kind < VELA_STR || !v.as.obj) return;
-    VelaObj *o = v.as.obj;
-    if (o->rc < 0) return; /* immortal static literal */
-    int64_t next;
-    if (__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE)) {
-        next = __atomic_sub_fetch(&o->rc, 1, __ATOMIC_ACQ_REL);
-    } else {
-        next = --o->rc;
-    }
-    if (next == 0) {
-        vela_free_obj(o);
-    }
-}
-
 void vela_mark_shared(VelaVal v) {
     if (v.kind < VELA_STR || !v.as.obj) return;
     VelaObj *o = v.as.obj;
-    if (o->rc < 0) return;
+    if (__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&o->rc, __ATOMIC_RELAXED) < 0) return;
     uint8_t prev = __atomic_exchange_n(&o->shared, 1, __ATOMIC_RELEASE);
     if (prev) return;
     switch (o->kind) {
@@ -279,13 +255,15 @@ void vela_mark_shared(VelaVal v) {
     }
 }
 
-static bool is_unique(VelaObj *o) {
-    return o && !__atomic_load_n(&o->shared, __ATOMIC_ACQUIRE) && o->rc == 1;
-}
-
 static size_t next_pow2(size_t n) {
     size_t p = 16;
-    while (p < n) p *= 2;
+    while (p < n) {
+        if (p > SIZE_MAX / 2) {
+            fprintf(stderr, "vela runtime: out of memory\n");
+            abort();
+        }
+        p *= 2;
+    }
     return p;
 }
 
@@ -348,15 +326,29 @@ VelaVal vela_list_from(const VelaVal *items, size_t len) {
 }
 
 VelaVal vela_map_new(size_t cap) {
+    size_t mcap = cap > 0 ? cap : 8;
+    if (mcap >= (size_t)INT32_MAX / 2) {
+        fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+        abort();
+    }
+    if (mcap > SIZE_MAX / sizeof(VelaMapEntry)) {
+        fprintf(stderr, "vela runtime: out of memory\n");
+        abort();
+    }
+    size_t bcap = next_pow2(mcap * 2);
+    if (bcap >= (size_t)INT32_MAX) {
+        fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+        abort();
+    }
     VelaMap *m = (VelaMap *)xmalloc(sizeof(VelaMap));
     obj_init(&m->hdr, VELA_MAP);
     m->len = 0;
     m->entry_len = 0;
-    m->cap = cap > 0 ? cap : 8;
+    m->cap = mcap;
     m->entries = (VelaMapEntry *)xmalloc(m->cap * sizeof(VelaMapEntry));
-    m->bucket_cap = next_pow2(m->cap * 2);
+    m->bucket_cap = bcap;
     m->bucket_used = 0;
-    m->buckets = (int64_t *)calloc(m->bucket_cap, sizeof(int64_t));
+    m->buckets = (int32_t *)calloc(m->bucket_cap, sizeof(int32_t));
     if (!m->buckets) {
         fprintf(stderr, "vela runtime: out of memory\n");
         abort();
@@ -382,8 +374,11 @@ VelaVal vela_box_get(VelaVal box) {
 
 void vela_box_set(VelaVal box, VelaVal val) {
     VelaBox *b = (VelaBox *)box.as.obj;
-    VelaVal nv = vela_retain(val);
     pthread_mutex_lock(&b->mu);
+    if (__atomic_load_n(&b->hdr.shared, __ATOMIC_ACQUIRE)) {
+        vela_mark_shared(val);
+    }
+    VelaVal nv = vela_retain(val);
     VelaVal old = b->val;
     b->val = nv;
     pthread_mutex_unlock(&b->mu);
@@ -792,11 +787,15 @@ VelaVal vela_debug(VelaVal v) {
 VelaVal vela_concat_own(VelaVal a, VelaVal b) {
     VelaVal sb = b.kind == VELA_STR ? vela_retain(b) : vela_to_string(b);
     VelaStr *xb = (VelaStr *)sb.as.obj;
-    if (a.kind == VELA_STR && is_unique(a.as.obj)) {
+    if (a.kind == VELA_STR && vela_is_unique(a.as.obj)) {
         VelaStr *xa = (VelaStr *)a.as.obj;
+        if (xb->len > SIZE_MAX - 1 - xa->len) {
+            fprintf(stderr, "vela runtime: out of memory\n");
+            abort();
+        }
         size_t total = xa->len + xb->len;
         if (total + 1 > xa->cap) {
-            size_t ncap = xa->cap ? xa->cap * 2 : 16;
+            size_t ncap = (xa->cap && xa->cap <= SIZE_MAX / 2) ? xa->cap * 2 : 16;
             if (ncap < total + 1) ncap = total + 1;
             xa->data = (char *)xrealloc(xa->data, ncap);
             xa->cap = ncap;
@@ -811,6 +810,43 @@ VelaVal vela_concat_own(VelaVal a, VelaVal b) {
     vela_release(sb);
     vela_release(a);
     return out;
+}
+
+VelaVal vela_concat_bytes_own(VelaVal a, const char *s, size_t n) {
+    if (a.kind != VELA_STR) {
+        VelaVal sa = vela_to_string(a);
+        vela_release(a);
+        a = sa;
+    }
+    if (n == 0) return a;
+    VelaStr *xa = (VelaStr *)a.as.obj;
+    if (n > SIZE_MAX - 1 - xa->len) {
+        fprintf(stderr, "vela runtime: out of memory\n");
+        abort();
+    }
+    size_t total = xa->len + n;
+    if (vela_is_unique(a.as.obj)) {
+        if (total + 1 > xa->cap) {
+            size_t ncap = (xa->cap && xa->cap <= SIZE_MAX / 2) ? xa->cap * 2 : 16;
+            if (ncap < total + 1) ncap = total + 1;
+            xa->data = (char *)xrealloc(xa->data, ncap);
+            xa->cap = ncap;
+        }
+        memcpy(xa->data + xa->len, s, n);
+        xa->len = total;
+        xa->data[total] = '\0';
+        return a;
+    }
+    VelaStr *out = (VelaStr *)xmalloc(sizeof(VelaStr));
+    obj_init(&out->hdr, VELA_STR);
+    out->len = total;
+    out->cap = total + 1;
+    out->data = (char *)xmalloc(out->cap);
+    if (xa->len > 0) memcpy(out->data, xa->data, xa->len);
+    memcpy(out->data + xa->len, s, n);
+    out->data[total] = '\0';
+    vela_release(a);
+    return (VelaVal){.kind = VELA_STR, .as.obj = &out->hdr};
 }
 
 VelaVal vela_concat(VelaVal a, VelaVal b) {
@@ -850,15 +886,51 @@ VelaVal vela_range(int64_t a, int64_t b, bool inclusive) {
 }
 
 /* --- List Operations (with Perceus FBIP in-place reuse when rc==1!) --- */
+VelaVal vela_list_push_own_slow(VelaVal list, VelaVal elem) {
+    VelaList *src = (VelaList *)list.as.obj;
+    if (vela_is_unique(list.as.obj)) {
+        if (src->len == src->cap) {
+            if (src->cap > SIZE_MAX / (2 * sizeof(VelaVal))) {
+                fprintf(stderr, "vela runtime: out of memory\n");
+                abort();
+            }
+            src->cap = src->cap ? src->cap * 2 : 4;
+            src->items = (VelaVal *)xrealloc(src->items, src->cap * sizeof(VelaVal));
+        }
+        src->items[src->len++] = vela_retain(elem);
+        return list;
+    }
+    if (src->len > SIZE_MAX / (2 * sizeof(VelaVal))) {
+        fprintf(stderr, "vela runtime: out of memory\n");
+        abort();
+    }
+    size_t ncap = src->len < 4 ? 8 : src->len * 2;
+    VelaVal nl = vela_list_new(ncap);
+    VelaList *dst = (VelaList *)nl.as.obj;
+    for (size_t i = 0; i < src->len; i++) dst->items[i] = vela_retain(src->items[i]);
+    dst->items[src->len] = vela_retain(elem);
+    dst->len = src->len + 1;
+    vela_release(list);
+    return nl;
+}
+
 VelaVal vela_list_push(VelaVal list, VelaVal elem) {
     VelaList *src = (VelaList *)list.as.obj;
-    if (is_unique(list.as.obj)) {
+    if (vela_is_unique(list.as.obj)) {
         if (src->len == src->cap) {
+            if (src->cap > SIZE_MAX / (2 * sizeof(VelaVal))) {
+                fprintf(stderr, "vela runtime: out of memory\n");
+                abort();
+            }
             src->cap = src->cap ? src->cap * 2 : 4;
             src->items = (VelaVal *)xrealloc(src->items, src->cap * sizeof(VelaVal));
         }
         src->items[src->len++] = vela_retain(elem);
         return vela_retain(list);
+    }
+    if (src->len > SIZE_MAX / (2 * sizeof(VelaVal))) {
+        fprintf(stderr, "vela runtime: out of memory\n");
+        abort();
     }
     size_t ncap = src->len < 4 ? 8 : src->len * 2;
     VelaVal nl = vela_list_new(ncap);
@@ -884,15 +956,26 @@ VelaVal vela_list_get_opt(VelaVal list, int64_t idx) {
 
 VelaVal vela_list_concat_own(VelaVal a, VelaVal b) {
     VelaList *la = (VelaList *)a.as.obj, *lb = (VelaList *)b.as.obj;
-    if (is_unique(a.as.obj)) {
+    if (vela_is_unique(a.as.obj)) {
+        if (la->len > SIZE_MAX / sizeof(VelaVal) || lb->len > SIZE_MAX / sizeof(VelaVal) - la->len) {
+            fprintf(stderr, "vela runtime: out of memory\n");
+            abort();
+        }
         size_t need = la->len + lb->len;
         if (need > la->cap) {
-            size_t ncap = la->cap ? la->cap * 2 : 4;
-            while (ncap < need) ncap *= 2;
+            size_t ncap = (la->cap && la->cap <= SIZE_MAX / (2 * sizeof(VelaVal))) ? la->cap * 2 : 4;
+            while (ncap < need) {
+                if (ncap > SIZE_MAX / (2 * sizeof(VelaVal))) {
+                    ncap = need;
+                    break;
+                }
+                ncap *= 2;
+            }
             la->items = (VelaVal *)xrealloc(la->items, ncap * sizeof(VelaVal));
             la->cap = ncap;
         }
-        for (size_t i = 0; i < lb->len; i++) la->items[la->len++] = vela_retain(lb->items[i]);
+        size_t b_len = lb->len;
+        for (size_t i = 0; i < b_len; i++) la->items[la->len++] = vela_retain(lb->items[i]);
         return a;
     }
     VelaVal out = vela_list_concat(a, b);
@@ -902,6 +985,10 @@ VelaVal vela_list_concat_own(VelaVal a, VelaVal b) {
 
 VelaVal vela_list_concat(VelaVal a, VelaVal b) {
     VelaList *la = (VelaList *)a.as.obj, *lb = (VelaList *)b.as.obj;
+    if (la->len > SIZE_MAX / sizeof(VelaVal) || lb->len > SIZE_MAX / sizeof(VelaVal) - la->len) {
+        fprintf(stderr, "vela runtime: out of memory\n");
+        abort();
+    }
     VelaVal out = vela_list_new(la->len + lb->len);
     VelaList *dst = (VelaList *)out.as.obj;
     for (size_t i = 0; i < la->len; i++) dst->items[dst->len++] = vela_retain(la->items[i]);
@@ -992,22 +1079,34 @@ VelaVal vela_list_sum(VelaVal list) {
 }
 
 /* --- Map Operations (O(1) open-addressed hash table + insertion order + FBIP reuse!) --- */
+static inline bool map_key_eq(VelaVal a, VelaVal b) {
+    if (a.kind == VELA_INT) return b.kind == VELA_INT && a.as.i == b.as.i;
+    return vela_eq(a, b);
+}
+
 static uint64_t vela_hash(VelaVal v) {
+    switch (v.kind) {
+    case VELA_UNIT:
+        return 0x9e3779b97f4a7c15ULL;
+    case VELA_INT:
+        return mix64((uint64_t)v.as.i ^ 0x517cc1b727220a95ULL);
+    case VELA_BOOL:
+        return mix64((uint64_t)(v.as.b ? 1 : 0) ^ 0x2545f4914f6cdd1dULL);
+    case VELA_FLOAT: {
+        double d = v.as.f == 0.0 ? 0.0 : v.as.f;
+        uint64_t bits;
+        memcpy(&bits, &d, sizeof(bits));
+        return mix64(bits ^ 0xd6e8feb86659fd93ULL);
+    }
+    case VELA_CHAR:
+        return mix64((uint64_t)(uint32_t)v.as.ch ^ 0xa0761d6478bd642fULL);
+    default:
+        break;
+    }
     uint64_t h = 14695981039346656037ULL;
     uint8_t k = (uint8_t)v.kind;
     h = fnv1a_bytes(h, &k, 1);
     switch (v.kind) {
-    case VELA_UNIT:
-        return h;
-    case VELA_INT:
-    case VELA_BOOL:
-        return fnv1a_bytes(h, &v.as.i, sizeof(v.as.i));
-    case VELA_FLOAT: {
-        double d = v.as.f == 0.0 ? 0.0 : v.as.f;
-        return fnv1a_bytes(h, &d, sizeof(d));
-    }
-    case VELA_CHAR:
-        return fnv1a_bytes(h, &v.as.ch, sizeof(v.as.ch));
     case VELA_STR: {
         VelaStr *s = (VelaStr *)v.as.obj;
         return fnv1a_bytes(h, s->data, s->len);
@@ -1044,7 +1143,11 @@ static uint64_t vela_hash(VelaVal v) {
 
 static void map_rehash(VelaMap *m, size_t new_bcap) {
     new_bcap = next_pow2(new_bcap);
-    int64_t *nb = (int64_t *)calloc(new_bcap, sizeof(int64_t));
+    if (new_bcap >= (size_t)INT32_MAX) {
+        fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+        abort();
+    }
+    int32_t *nb = (int32_t *)calloc(new_bcap, sizeof(int32_t));
     if (!nb) {
         fprintf(stderr, "vela runtime: out of memory\n");
         abort();
@@ -1057,12 +1160,17 @@ static void map_rehash(VelaMap *m, size_t new_bcap) {
         write++;
     }
     m->entry_len = write;
+    if (m->entry_len >= (size_t)INT32_MAX) {
+        free(nb);
+        fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+        abort();
+    }
     size_t mask = new_bcap - 1;
     size_t used = 0;
     for (size_t i = 0; i < m->entry_len; i++) {
         size_t pos = (size_t)(m->entries[i].hash & mask);
         while (nb[pos] != 0) pos = (pos + 1) & mask;
-        nb[pos] = (int64_t)(i + 1);
+        nb[pos] = (int32_t)(i + 1);
         used++;
     }
     free(m->buckets);
@@ -1076,12 +1184,19 @@ static int64_t map_find_entry(const VelaMap *m, VelaVal key, uint64_t h) {
     size_t mask = m->bucket_cap - 1;
     size_t pos = (size_t)(h & mask);
     for (size_t step = 0; step < m->bucket_cap; step++) {
-        int64_t slot = m->buckets[pos];
+        int32_t slot = m->buckets[pos];
         if (slot == 0) return -1;
         if (slot > 0) {
             size_t idx = (size_t)(slot - 1);
-            if (m->entries[idx].alive && m->entries[idx].hash == h && vela_eq(m->entries[idx].key, key)) {
-                return (int64_t)idx;
+            const VelaMapEntry *e = &m->entries[idx];
+            if (e->alive && e->hash == h) {
+                if (key.kind == VELA_INT) {
+                    if (e->key.kind == VELA_INT && e->key.as.i == key.as.i) {
+                        return (int64_t)idx;
+                    }
+                } else if (vela_eq(e->key, key)) {
+                    return (int64_t)idx;
+                }
             }
         }
         pos = (pos + 1) & mask;
@@ -1092,14 +1207,19 @@ static int64_t map_find_entry(const VelaMap *m, VelaVal key, uint64_t h) {
 static void map_put_inplace(VelaMap *m, VelaVal key, VelaVal val, uint64_t h) {
     int64_t existing = map_find_entry(m, key, h);
     if (existing >= 0) {
+        VelaVal nv = vela_retain(val);
         vela_release(m->entries[existing].val);
-        m->entries[existing].val = vela_retain(val);
+        m->entries[existing].val = nv;
         return;
     }
     if ((m->bucket_used + 1) * 10 >= m->bucket_cap * 6) {
         if (m->len * 10 < m->bucket_cap * 3) {
             map_rehash(m, m->bucket_cap);
         } else {
+            if (m->bucket_cap > SIZE_MAX / 2) {
+                fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+                abort();
+            }
             map_rehash(m, m->bucket_cap * 2);
         }
     }
@@ -1107,9 +1227,22 @@ static void map_put_inplace(VelaMap *m, VelaVal key, VelaVal val, uint64_t h) {
         if (m->len * 2 < m->cap) {
             map_rehash(m, m->bucket_cap);
         } else {
-            m->cap = m->cap ? m->cap * 2 : 8;
+            if (m->cap > SIZE_MAX / 2) {
+                fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+                abort();
+            }
+            size_t ncap = m->cap ? m->cap * 2 : 8;
+            if (ncap >= (size_t)INT32_MAX || ncap > SIZE_MAX / sizeof(VelaMapEntry)) {
+                fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+                abort();
+            }
+            m->cap = ncap;
             m->entries = (VelaMapEntry *)xrealloc(m->entries, m->cap * sizeof(VelaMapEntry));
         }
+    }
+    if (m->entry_len >= (size_t)INT32_MAX - 1) {
+        fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+        abort();
     }
     size_t idx = m->entry_len++;
     m->entries[idx].key = vela_retain(key);
@@ -1121,15 +1254,13 @@ static void map_put_inplace(VelaMap *m, VelaVal key, VelaVal val, uint64_t h) {
     size_t pos = (size_t)(h & mask);
     while (m->buckets[pos] > 0) pos = (pos + 1) & mask;
     if (m->buckets[pos] == 0) m->bucket_used++;
-    m->buckets[pos] = (int64_t)(idx + 1);
+    m->buckets[pos] = (int32_t)(idx + 1);
 }
 
-VelaVal vela_map_insert(VelaVal map, VelaVal key, VelaVal val) {
-    VelaMap *src = (VelaMap *)map.as.obj;
-    uint64_t h = vela_hash(key);
-    if (is_unique(map.as.obj)) {
-        map_put_inplace(src, key, val, h);
-        return vela_retain(map);
+static VelaVal map_insert_copy(const VelaMap *src, VelaVal key, VelaVal val, uint64_t h) {
+    if (src->len >= (size_t)INT32_MAX - 1) {
+        fprintf(stderr, "vela runtime: map capacity exceeds int32_t limit\n");
+        abort();
     }
     VelaVal nm = vela_map_new(src->len + 1 < 8 ? 8 : src->len + 1);
     VelaMap *dst = (VelaMap *)nm.as.obj;
@@ -1142,6 +1273,28 @@ VelaVal vela_map_insert(VelaVal map, VelaVal key, VelaVal val) {
     return nm;
 }
 
+VelaVal vela_map_insert(VelaVal map, VelaVal key, VelaVal val) {
+    VelaMap *src = (VelaMap *)map.as.obj;
+    uint64_t h = vela_hash(key);
+    if (vela_is_unique(map.as.obj)) {
+        map_put_inplace(src, key, val, h);
+        return vela_retain(map);
+    }
+    return map_insert_copy(src, key, val, h);
+}
+
+VelaVal vela_map_insert_own(VelaVal map, VelaVal key, VelaVal val) {
+    VelaMap *src = (VelaMap *)map.as.obj;
+    uint64_t h = vela_hash(key);
+    if (vela_is_unique(map.as.obj)) {
+        map_put_inplace(src, key, val, h);
+        return map;
+    }
+    VelaVal nm = map_insert_copy(src, key, val, h);
+    vela_release(map);
+    return nm;
+}
+
 VelaVal vela_map_get(VelaVal map, VelaVal key) {
     VelaMap *m = (VelaMap *)map.as.obj;
     int64_t idx = map_find_entry(m, key, vela_hash(key));
@@ -1151,35 +1304,57 @@ VelaVal vela_map_get(VelaVal map, VelaVal key) {
     return vela_ctor_new("Option.None", 0, NULL, NULL);
 }
 
-VelaVal vela_map_remove(VelaVal map, VelaVal key) {
-    VelaMap *src = (VelaMap *)map.as.obj;
-    uint64_t h = vela_hash(key);
-    if (is_unique(map.as.obj)) {
-        int64_t idx = map_find_entry(src, key, h);
-        if (idx >= 0) {
-            vela_release(src->entries[idx].key);
-            vela_release(src->entries[idx].val);
-            src->entries[idx].alive = false;
-            src->len--;
-            size_t mask = src->bucket_cap - 1;
-            size_t pos = (size_t)(h & mask);
-            for (size_t step = 0; step < src->bucket_cap; step++) {
-                if (src->buckets[pos] == idx + 1) {
-                    src->buckets[pos] = -1;
-                    break;
-                }
-                pos = (pos + 1) & mask;
+static void map_remove_inplace(VelaMap *src, VelaVal key, uint64_t h) {
+    int64_t idx = map_find_entry(src, key, h);
+    if (idx >= 0) {
+        VelaVal old_k = src->entries[idx].key;
+        VelaVal old_v = src->entries[idx].val;
+        src->entries[idx].alive = false;
+        src->len--;
+        size_t mask = src->bucket_cap - 1;
+        size_t pos = (size_t)(h & mask);
+        for (size_t step = 0; step < src->bucket_cap; step++) {
+            if (src->buckets[pos] == (int32_t)(idx + 1)) {
+                src->buckets[pos] = -1;
+                break;
             }
+            pos = (pos + 1) & mask;
         }
-        return vela_retain(map);
+        vela_release(old_k);
+        vela_release(old_v);
     }
+}
+
+static VelaVal map_remove_copy(const VelaMap *src, VelaVal key, uint64_t h) {
     VelaVal nm = vela_map_new(src->len > 0 ? src->len : 8);
     VelaMap *dst = (VelaMap *)nm.as.obj;
     for (size_t i = 0; i < src->entry_len; i++) {
-        if (src->entries[i].alive && !(src->entries[i].hash == h && vela_eq(src->entries[i].key, key))) {
+        if (src->entries[i].alive && !(src->entries[i].hash == h && map_key_eq(src->entries[i].key, key))) {
             map_put_inplace(dst, src->entries[i].key, src->entries[i].val, src->entries[i].hash);
         }
     }
+    return nm;
+}
+
+VelaVal vela_map_remove(VelaVal map, VelaVal key) {
+    VelaMap *src = (VelaMap *)map.as.obj;
+    uint64_t h = vela_hash(key);
+    if (vela_is_unique(map.as.obj)) {
+        map_remove_inplace(src, key, h);
+        return vela_retain(map);
+    }
+    return map_remove_copy(src, key, h);
+}
+
+VelaVal vela_map_remove_own(VelaVal map, VelaVal key) {
+    VelaMap *src = (VelaMap *)map.as.obj;
+    uint64_t h = vela_hash(key);
+    if (vela_is_unique(map.as.obj)) {
+        map_remove_inplace(src, key, h);
+        return map;
+    }
+    VelaVal nm = map_remove_copy(src, key, h);
+    vela_release(map);
     return nm;
 }
 
@@ -1238,17 +1413,13 @@ VelaVal vela_str_split(VelaVal s, VelaVal sep) {
         const char *hit = mem_find(p, (size_t)(end - p), sp->data, sp->len);
         if (!hit) {
             VelaVal part = vela_str_from(p, (size_t)(end - p));
-            VelaVal nout = vela_list_push(out, part);
+            out = vela_list_push_own(out, part);
             vela_release(part);
-            vela_release(out);
-            out = nout;
             break;
         }
         VelaVal part = vela_str_from(p, (size_t)(hit - p));
-        VelaVal nout = vela_list_push(out, part);
+        out = vela_list_push_own(out, part);
         vela_release(part);
-        vela_release(out);
-        out = nout;
         p = hit + sp->len;
     }
     return out;

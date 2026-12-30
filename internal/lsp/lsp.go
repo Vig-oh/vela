@@ -120,7 +120,7 @@ func (s *Server) handle(msg rpcMessage) bool {
 					"documentSymbolProvider":     true,
 					"documentFormattingProvider": true,
 				},
-				"serverInfo": map[string]any{"name": "vela-lsp", "version": "1.2.0"},
+				"serverInfo": map[string]any{"name": "vela-lsp", "version": "1.3.0"},
 			},
 		})
 	case "initialized":

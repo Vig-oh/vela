@@ -17,13 +17,14 @@ import (
 
 // VM executes a compiled bytecode.Program.
 type VM struct {
-	prog     *bytecode.Program
-	globals  map[string]Value
-	globalMu *sync.RWMutex
-	stack    []Value
-	frames   []Frame
-	handlers []HandlerFrame
-	scopes   []*TaskScope
+	prog      *bytecode.Program
+	globals   map[string]Value
+	globalMu  *sync.RWMutex
+	stack     []Value
+	locals    []Value
+	frames    []Frame
+	handlers  []HandlerFrame
+	scopes    []*TaskScope
 	stdout    io.Writer
 	stdin     *bufio.Reader
 	ioMu      *sync.Mutex
@@ -56,6 +57,9 @@ func New(prog *bytecode.Program, opts Options) *VM {
 		prog:      prog,
 		globals:   map[string]Value{},
 		globalMu:  &sync.RWMutex{},
+		stack:     make([]Value, 0, 256),
+		locals:    make([]Value, 0, 256),
+		frames:    make([]Frame, 0, 64),
 		stdout:    out,
 		stdin:     in,
 		ioMu:      &sync.Mutex{},
@@ -82,6 +86,9 @@ func (v *VM) fork() *VM {
 		prog:     v.prog,
 		globals:  snap,
 		globalMu: &sync.RWMutex{},
+		stack:    make([]Value, 0, 256),
+		locals:   make([]Value, 0, 256),
+		frames:   make([]Frame, 0, 64),
 		stdout:   v.stdout,
 		stdin:    v.stdin,
 		ioMu:     v.ioMu,
@@ -288,7 +295,8 @@ func (v *VM) callValue(callee Value, args []Value) (Value, error) {
 		if len(args) != 1 {
 			return UnitVal(), fmt.Errorf("resume expects 1 argument, got %d", len(args))
 		}
-		return v.invokeContinuation(callee.Cont, args[0])
+		res, _, err := v.invokeContinuation(callee.Cont, args[0])
+		return res, err
 	default:
 		return UnitVal(), fmt.Errorf("value %s is not callable", callee.Debug())
 	}
@@ -297,24 +305,59 @@ func (v *VM) callValue(callee Value, args []Value) (Value, error) {
 func (v *VM) callClosure(cl *Closure, args []Value) (Value, error) {
 	baseFrames := len(v.frames)
 	v.pushFrame(cl, args)
-	return v.runUntil(baseFrames)
+	res, _, err := v.runUntil(baseFrames)
+	return res, err
 }
 
 func (v *VM) pushFrame(cl *Closure, args []Value) {
-	cells := make([]*Cell, cl.Fn.NumLocals)
-	for i := range cells {
-		var val Value
-		if i < len(args) {
-			val = args[i]
+	n := cl.Fn.NumLocals
+	localsBase := len(v.locals)
+	var cells []*Cell
+	if cl.Fn.HasCapturedLocals {
+		cells = make([]*Cell, n)
+		for i := range cells {
+			var val Value
+			if i < len(args) {
+				val = args[i]
+			}
+			cells[i] = &Cell{Val: val}
 		}
-		cells[i] = &Cell{Val: val}
+	} else if n > 0 {
+		end := localsBase + n
+		if end <= cap(v.locals) {
+			v.locals = v.locals[:end]
+		} else {
+			newCap := cap(v.locals) * 2
+			if newCap < end {
+				newCap = end
+			}
+			grown := make([]Value, end, newCap)
+			copy(grown, v.locals)
+			v.locals = grown
+		}
+		if len(args) > 0 {
+			limit := len(args)
+			if limit > n {
+				limit = n
+			}
+			copy(v.locals[localsBase:end], args[:limit])
+		}
 	}
 	v.frames = append(v.frames, Frame{
-		Closure: cl,
-		IP:      0,
-		Base:    len(v.stack),
-		Cells:   cells,
+		Closure:    cl,
+		IP:         0,
+		Base:       len(v.stack),
+		LocalsBase: localsBase,
+		Cells:      cells,
 	})
+}
+
+func (v *VM) releaseFrameLocals(f *Frame) {
+	if f.Cells == nil && f.Closure.Fn.NumLocals > 0 {
+		base := f.LocalsBase
+		clear(v.locals[base:])
+		v.locals = v.locals[:base]
+	}
 }
 
 func (v *VM) pop() Value {
@@ -336,14 +379,15 @@ func (v *VM) constStr(idx int) string {
 	return v.prog.Consts[idx].Str
 }
 
-func (v *VM) runUntil(targetDepth int) (Value, error) {
+func (v *VM) runUntil(targetDepth int) (Value, bool, error) {
 	for len(v.frames) > targetDepth {
 		fi := len(v.frames) - 1
 		frame := &v.frames[fi]
 		if frame.IP >= len(frame.Closure.Fn.Code) {
+			v.releaseFrameLocals(frame)
 			v.frames = v.frames[:fi]
 			if len(v.frames) == targetDepth {
-				return UnitVal(), nil
+				return UnitVal(), false, nil
 			}
 			v.push(UnitVal())
 			continue
@@ -375,9 +419,18 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 		case bytecode.OpDup:
 			v.push(v.peek())
 		case bytecode.OpGetLocal:
-			v.push(frame.Cells[ins.A].Val)
+			if frame.Cells != nil {
+				v.push(frame.Cells[ins.A].Val)
+			} else {
+				v.push(v.locals[frame.LocalsBase+ins.A])
+			}
 		case bytecode.OpSetLocal:
-			frame.Cells[ins.A].Val = v.pop()
+			val := v.pop()
+			if frame.Cells != nil {
+				frame.Cells[ins.A].Val = val
+			} else {
+				v.locals[frame.LocalsBase+ins.A] = val
+			}
 		case bytecode.OpGetUpval:
 			v.push(frame.Closure.Upvals[ins.A].Val)
 		case bytecode.OpSetUpval:
@@ -388,7 +441,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			val, ok := v.globals[name]
 			v.globalMu.RUnlock()
 			if !ok {
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "undefined global '%s'", name)
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "undefined global '%s'", name)
 			}
 			v.push(val)
 		case bytecode.OpSetGlobal:
@@ -458,7 +511,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			obj := v.pop()
 			val, err := v.getField(obj, name)
 			if err != nil {
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "%v", err)
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "%v", err)
 			}
 			v.push(val)
 		case bytecode.OpGetIndex:
@@ -466,7 +519,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			obj := v.pop()
 			val, err := v.getIndex(obj, idx)
 			if err != nil {
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "%v", err)
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "%v", err)
 			}
 			v.push(val)
 		case bytecode.OpConcat:
@@ -502,20 +555,20 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				v.push(FloatVal(a.Float / b.Float))
 			} else {
 				if b.Int == 0 {
-					return UnitVal(), v.runtimeErr(frame, ins.Line, "division by zero")
+					return UnitVal(), false, v.runtimeErr(frame, ins.Line, "division by zero")
 				}
 				if a.Int == math.MinInt64 && b.Int == -1 {
-					return UnitVal(), v.runtimeErr(frame, ins.Line, "integer overflow in division")
+					return UnitVal(), false, v.runtimeErr(frame, ins.Line, "integer overflow in division")
 				}
 				v.push(IntVal(a.Int / b.Int))
 			}
 		case bytecode.OpMod:
 			b, a := v.pop(), v.pop()
 			if b.Int == 0 {
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "modulo by zero")
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "modulo by zero")
 			}
 			if a.Int == math.MinInt64 && b.Int == -1 {
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "integer overflow in modulo")
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "integer overflow in modulo")
 			}
 			v.push(IntVal(a.Int % b.Int))
 		case bytecode.OpNeg:
@@ -524,7 +577,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				v.push(FloatVal(-a.Float))
 			} else {
 				if a.Int == math.MinInt64 {
-					return UnitVal(), v.runtimeErr(frame, ins.Line, "integer overflow in negation")
+					return UnitVal(), false, v.runtimeErr(frame, ins.Line, "integer overflow in negation")
 				}
 				v.push(IntVal(-a.Int))
 			}
@@ -597,7 +650,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			case KindList:
 				v.push(val.List[ins.A])
 			default:
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "cannot destructure %s", val.Debug())
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "cannot destructure %s", val.Debug())
 			}
 		case bytecode.OpListTail:
 			val := v.pop()
@@ -607,7 +660,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 		case bytecode.OpAssert:
 			cond := v.pop()
 			if !cond.Bool {
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "%s", v.constStr(ins.A))
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "%s", v.constStr(ins.A))
 			}
 		case bytecode.OpClosure:
 			fn := v.prog.Fns[ins.A]
@@ -626,6 +679,22 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				base := len(v.stack) - ins.A
 				v.pushFrame(callee.Closure, v.stack[base:])
 				v.stack = v.stack[:base]
+			} else if callee.Kind == KindCont {
+				if ins.A != 1 {
+					return UnitVal(), false, v.runtimeErr(frame, ins.Line, "resume expects 1 argument, got %d", ins.A)
+				}
+				arg := v.pop()
+				res, unwound, err := v.invokeContinuation(callee.Cont, arg)
+				if err != nil {
+					return UnitVal(), false, v.runtimeErr(frame, ins.Line, "%v", err)
+				}
+				if unwound {
+					if len(v.frames) <= targetDepth {
+						return res, true, nil
+					}
+					continue
+				}
+				v.push(res)
 			} else if callee.Kind == KindBuiltin && v.tryPushListHelper(callee.Builtin.Name, ins.A) {
 				// Pushed bytecode helper frame so algebraic effects/continuations unwind cleanly.
 			} else {
@@ -638,7 +707,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				}
 				res, err := v.callValue(callee, args)
 				if err != nil {
-					return UnitVal(), v.runtimeErr(frame, ins.Line, "%v", err)
+					return UnitVal(), false, v.runtimeErr(frame, ins.Line, "%v", err)
 				}
 				v.push(res)
 			}
@@ -651,13 +720,14 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			recv := v.pop()
 			res, pushedFrame, err := v.callMethod(recv, method, args)
 			if err != nil {
-				return UnitVal(), v.runtimeErr(frame, ins.Line, "%v", err)
+				return UnitVal(), false, v.runtimeErr(frame, ins.Line, "%v", err)
 			}
 			if !pushedFrame {
 				v.push(res)
 			}
 		case bytecode.OpReturn:
 			retVal := v.pop()
+			v.releaseFrameLocals(frame)
 			v.frames = v.frames[:fi]
 			// If a handler's body thunk just exited normally, pop the handler and apply RetArm!
 			if len(v.handlers) > 0 && v.handlers[len(v.handlers)-1].FrameIdx == len(v.frames)-1 {
@@ -672,29 +742,37 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				}
 			}
 			if len(v.frames) == targetDepth {
-				return retVal, nil
+				return retVal, false, nil
 			}
 			v.push(retVal)
 		case bytecode.OpReturnFn:
 			retVal := v.pop()
 			// Unwind any enclosing handle-body thunks plus the enclosing non-handle-body fn frame.
+			baseLocals := len(v.locals)
 			for len(v.frames) > 0 && v.frames[len(v.frames)-1].Closure.Fn.IsHandleBody {
+				baseLocals = v.frames[len(v.frames)-1].LocalsBase
 				v.frames = v.frames[:len(v.frames)-1]
 			}
 			baseStack := len(v.stack)
 			if len(v.frames) > 0 {
-				baseStack = v.frames[len(v.frames)-1].Base
+				f := &v.frames[len(v.frames)-1]
+				baseStack = f.Base
+				baseLocals = f.LocalsBase
 				v.frames = v.frames[:len(v.frames)-1]
 			}
 			if baseStack <= len(v.stack) {
 				v.stack = v.stack[:baseStack]
+			}
+			if baseLocals < len(v.locals) {
+				clear(v.locals[baseLocals:])
+				v.locals = v.locals[:baseLocals]
 			}
 			// Drop any handler frames installed inside the unwound function(s).
 			for len(v.handlers) > 0 && v.handlers[len(v.handlers)-1].FrameIdx >= len(v.frames) {
 				v.handlers = v.handlers[:len(v.handlers)-1]
 			}
 			if len(v.frames) <= targetDepth {
-				return retVal, nil
+				return retVal, false, nil
 			}
 			v.push(retVal)
 		case bytecode.OpPushHandle:
@@ -733,7 +811,7 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			if found < 0 {
 				res, err := v.defaultEffect(opName, args)
 				if err != nil {
-					return UnitVal(), v.runtimeErr(frame, ins.Line, "%v", err)
+					return UnitVal(), false, v.runtimeErr(frame, ins.Line, "%v", err)
 				}
 				v.push(res)
 				continue
@@ -743,13 +821,20 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			// Capture delimited continuation slice above handler h (deep handler!).
 			baseFrameIdx := h.FrameIdx + 1
 			baseStackLen := h.StackLen
-			capFrames := cloneFrames(v.frames[baseFrameIdx:], baseStackLen)
+			baseLocalsLen := v.frames[baseFrameIdx].LocalsBase
+			capFrames := cloneFrames(v.frames[baseFrameIdx:], baseStackLen, baseLocalsLen)
 			capStack := make([]Value, len(v.stack)-baseStackLen)
 			copy(capStack, v.stack[baseStackLen:])
+			var capLocals []Value
+			if len(v.locals) > baseLocalsLen {
+				capLocals = make([]Value, len(v.locals)-baseLocalsLen)
+				copy(capLocals, v.locals[baseLocalsLen:])
+			}
 			capHandlers := cloneHandlers(v.handlers[found+1:], baseFrameIdx, baseStackLen)
 			cont := &Continuation{
 				Frames:   capFrames,
 				Stack:    capStack,
+				Locals:   capLocals,
 				Handlers: capHandlers,
 				Arms:     h.Arms,
 				RetArm:   h.RetArm,
@@ -757,9 +842,16 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 			// Unwind to handler's enclosing frame & invoke handler arm outside h.
 			v.frames = v.frames[:baseFrameIdx]
 			v.stack = v.stack[:baseStackLen]
+			if baseLocalsLen < len(v.locals) {
+				clear(v.locals[baseLocalsLen:])
+				v.locals = v.locals[:baseLocalsLen]
+			}
 			v.handlers = v.handlers[:found]
 			callArgs := append(args, Value{Kind: KindCont, Cont: cont})
 			v.pushFrame(armCl, callArgs)
+			if len(v.frames) <= targetDepth {
+				return UnitVal(), true, nil
+			}
 		case bytecode.OpEnterScope:
 			sc := &TaskScope{}
 			v.scopes = append(v.scopes, sc)
@@ -771,18 +863,19 @@ func (v *VM) runUntil(targetDepth int) (Value, error) {
 				sc.wg.Wait()
 			}
 		default:
-			return UnitVal(), v.runtimeErr(frame, ins.Line, "unknown opcode %s", ins.Op)
+			return UnitVal(), false, v.runtimeErr(frame, ins.Line, "unknown opcode %s", ins.Op)
 		}
 	}
-	return UnitVal(), nil
+	return UnitVal(), false, nil
 }
 
 // invokeContinuation resumes a captured delimited continuation with val (deep handler).
-// Because we clone Frames, Stack, Handlers, and each Frame's Cells slice on every entry,
+// Because we clone Frames, Stack, Locals, Handlers, and each Frame's Cells slice on every entry,
 // multi-shot `resume` (calling resume multiple times) works with total isolation!
-func (v *VM) invokeContinuation(cont *Continuation, val Value) (Value, error) {
+func (v *VM) invokeContinuation(cont *Continuation, val Value) (Value, bool, error) {
 	baseFrameIdx := len(v.frames)
 	baseStackLen := len(v.stack)
+	baseLocalsLen := len(v.locals)
 	targetDepth := baseFrameIdx
 
 	// Re-push deep handler frame right below resumed continuation frames.
@@ -798,17 +891,26 @@ func (v *VM) invokeContinuation(cont *Continuation, val Value) (Value, error) {
 	resStack[len(cont.Stack)] = val
 	v.stack = append(v.stack, resStack...)
 
-	// Restore cloned frames shifted by baseStackLen.
+	// Restore cloned flat locals snapshot.
+	if len(cont.Locals) > 0 {
+		v.locals = append(v.locals, cont.Locals...)
+	}
+
+	// Restore cloned frames shifted by baseStackLen and baseLocalsLen.
 	for _, cf := range cont.Frames {
-		ncells := make([]*Cell, len(cf.Cells))
-		for i, c := range cf.Cells {
-			ncells[i] = &Cell{Val: c.Val}
+		var ncells []*Cell
+		if cf.Cells != nil {
+			ncells = make([]*Cell, len(cf.Cells))
+			for i, c := range cf.Cells {
+				ncells[i] = &Cell{Val: c.Val}
+			}
 		}
 		v.frames = append(v.frames, Frame{
-			Closure: cf.Closure,
-			IP:      cf.IP,
-			Base:    cf.Base + baseStackLen,
-			Cells:   ncells,
+			Closure:    cf.Closure,
+			IP:         cf.IP,
+			Base:       cf.Base + baseStackLen,
+			LocalsBase: cf.LocalsBase + baseLocalsLen,
+			Cells:      ncells,
 		})
 	}
 	// Restore cloned inner handlers shifted to new offsets.
@@ -823,26 +925,30 @@ func (v *VM) invokeContinuation(cont *Continuation, val Value) (Value, error) {
 	// Wait: when the resumed thunk finishes normally inside invokeContinuation, OpReturn checks
 	// FrameIdx == len(v.frames)-1 (which is baseFrameIdx-1!). Wait: if targetDepth == baseFrameIdx,
 	// ensure we save/restore caller stack frame cleanly!
-	res, err := v.runUntil(targetDepth)
+	res, unwound, err := v.runUntil(targetDepth)
 	// Clean up handler if aborted inside resume without normal return (already popped on OpPerform).
 	for len(v.handlers) > 0 && v.handlers[len(v.handlers)-1].FrameIdx >= baseFrameIdx {
 		v.handlers = v.handlers[:len(v.handlers)-1]
 	}
-	return res, err
+	return res, unwound, err
 }
 
-func cloneFrames(src []Frame, baseStack int) []Frame {
+func cloneFrames(src []Frame, baseStack, baseLocals int) []Frame {
 	out := make([]Frame, len(src))
 	for i, f := range src {
-		ncells := make([]*Cell, len(f.Cells))
-		for j, c := range f.Cells {
-			ncells[j] = &Cell{Val: c.Val}
+		var ncells []*Cell
+		if f.Cells != nil {
+			ncells = make([]*Cell, len(f.Cells))
+			for j, c := range f.Cells {
+				ncells[j] = &Cell{Val: c.Val}
+			}
 		}
 		out[i] = Frame{
-			Closure: f.Closure,
-			IP:      f.IP,
-			Base:    f.Base - baseStack,
-			Cells:   ncells,
+			Closure:    f.Closure,
+			IP:         f.IP,
+			Base:       f.Base - baseStack,
+			LocalsBase: f.LocalsBase - baseLocals,
+			Cells:      ncells,
 		}
 	}
 	return out

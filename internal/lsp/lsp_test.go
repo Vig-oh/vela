@@ -173,7 +173,7 @@ func TestLSPUTF16ColumnsAndVersion(t *testing.T) {
 		if id, ok := m["id"].(float64); ok && int(id) == 1 {
 			res := m["result"].(map[string]any)
 			si := res["serverInfo"].(map[string]any)
-			if si["version"] == "1.2.0" {
+			if si["version"] == "1.3.0" {
 				gotVer = true
 			}
 		}
@@ -186,7 +186,7 @@ func TestLSPUTF16ColumnsAndVersion(t *testing.T) {
 		}
 	}
 	if !gotVer {
-		t.Errorf("expected serverInfo.version == 1.2.0")
+		t.Errorf("expected serverInfo.version == 1.3.0")
 	}
 	if gotDiagCol != 21 {
 		t.Errorf("expected UTF-16 diagnostic start col 21 for \"oops\", got %d", gotDiagCol)
