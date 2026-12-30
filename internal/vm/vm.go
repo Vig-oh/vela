@@ -31,6 +31,7 @@ type VM struct {
 	args      []string
 	randSrc   *rand.Rand
 	preloaded map[string]Value
+	sandbox   bool
 }
 
 // Options configures VM I/O streams and CLI arguments (great for tests and WASM!).
@@ -39,6 +40,7 @@ type Options struct {
 	Stdin     io.Reader
 	Args      []string
 	Preloaded map[string]Value
+	Sandbox   bool // Disables host filesystem and env access (for browser/WASM execution).
 }
 
 // New creates a VM ready to run prog.
@@ -66,6 +68,7 @@ func New(prog *bytecode.Program, opts Options) *VM {
 		args:      opts.Args,
 		randSrc:   rand.New(rand.NewSource(time.Now().UnixNano())),
 		preloaded: opts.Preloaded,
+		sandbox:   opts.Sandbox,
 	}
 	vm.registerGlobals()
 	for k, val := range opts.Preloaded {
@@ -94,6 +97,7 @@ func (v *VM) fork() *VM {
 		ioMu:     v.ioMu,
 		args:     v.args,
 		randSrc:  rand.New(rand.NewSource(time.Now().UnixNano())),
+		sandbox:  v.sandbox,
 	}
 }
 
@@ -1016,17 +1020,26 @@ func (v *VM) defaultEffect(opName string, args []Value) (Value, error) {
 		}
 		return StrVal(strings.TrimRight(line, "\r\n")), nil
 	case "Fs.read_text":
+		if v.sandbox {
+			return CtorVal("Result.Err", StrVal("filesystem disabled in browser sandbox")), nil
+		}
 		data, err := os.ReadFile(args[0].Str)
 		if err != nil {
 			return CtorVal("Result.Err", StrVal(err.Error())), nil
 		}
 		return CtorVal("Result.Ok", StrVal(string(data))), nil
 	case "Fs.write_text":
+		if v.sandbox {
+			return CtorVal("Result.Err", StrVal("filesystem disabled in browser sandbox")), nil
+		}
 		if err := os.WriteFile(args[0].Str, []byte(args[1].Str), 0644); err != nil {
 			return CtorVal("Result.Err", StrVal(err.Error())), nil
 		}
 		return CtorVal("Result.Ok", UnitVal()), nil
 	case "Fs.exists":
+		if v.sandbox {
+			return BoolVal(false), nil
+		}
 		_, err := os.Stat(args[0].Str)
 		return BoolVal(err == nil), nil
 	case "Clock.now_ms":
@@ -1043,6 +1056,9 @@ func (v *VM) defaultEffect(opName string, args []Value) (Value, error) {
 		}
 		return IntVal(v.randSrc.Int63n(n)), nil
 	case "Env.get":
+		if v.sandbox {
+			return CtorVal("Option.None"), nil
+		}
 		val, ok := os.LookupEnv(args[0].Str)
 		if !ok {
 			return CtorVal("Option.None"), nil

@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build cross-platform CLI binaries & VS Code extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TARGETS=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+          )
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            OUT="vela"
+            if [[ "$GOOS" == "windows" ]]; then
+              OUT="vela.exe"
+            fi
+            STAGE="dist/stage-${GOOS}-${GOARCH}"
+            mkdir -p "$STAGE"
+            echo "Building ${GOOS}/${GOARCH}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "${STAGE}/${OUT}" ./cmd/vela
+            cp LICENSE README.md "$STAGE/"
+            if [[ "$GOOS" == "windows" ]]; then
+              (cd "$STAGE" && zip -q "../vela-${GOOS}-${GOARCH}.zip" "$OUT" LICENSE README.md)
+            else
+              tar -C "$STAGE" -czf "dist/vela-${GOOS}-${GOARCH}.tar.gz" "$OUT" LICENSE README.md
+            fi
+            rm -rf "$STAGE"
+          done
+
+          VSIX_PATH="$(python3 editors/vscode/package_vsix.py)"
+          cp "$VSIX_PATH" dist/
+
+          (cd dist && sha256sum vela-*.tar.gz vela-*.zip *.vsix > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/vela-*.tar.gz
+            dist/vela-*.zip
+            dist/*.vsix
+            dist/SHA256SUMS.txt

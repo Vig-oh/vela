@@ -1,0 +1,108 @@
+# Vela (`.vela`) — Language Reference for Coding Agents & LLMs
+
+> Repo: https://github.com/Vig-oh/vela (not `go-vela/vela` or other repos named Vela)
+> Version: 1.3.0 | License: MIT | Toolchain: single zero-dependency Go 1.26+ binary + C99/GCC native backend
+
+## Quick Commands
+
+```bash
+vela check file.vela                 # Incremental type, effect, and exhaustiveness check
+vela test std/ examples/             # Run inline `test "..."` blocks (skips unchanged passing tests)
+vela run file.vela [-- args]         # Run on bytecode VM (full multi-shot algebraic effects)
+vela build file.vela -o out --release # Compile via C99 + GCC (-O3, Perceus RC/FBIP reuse)
+vela fmt file.vela [--check]         # Comment-preserving AST formatter
+vela disasm file.vela                # Disassemble bytecode
+vela cache stats|clear|prune         # Inspect or prune ~/.cache/vela/v1/f1/
+```
+
+Add `--no-cache` to `run`, `check`, `build`, or `test` to bypass `~/.cache/vela`.
+
+## Core Syntax Cheatsheet
+
+- Indentation-significant blocks introduced by `:`. Single-expression functions use `=`.
+- Line comments: `//`. Doc comments: `///`. (Not `#`.)
+- Variables: `let x = 1` (immutable), `let mut y = 0` (mutable).
+- Types: `Int`, `Float`, `Bool`, `String`, `Unit`, `List[T]`, `Map[K, V]`, `Set[T]`, `Option[T]`, `Result[T, E]`, `Chan[T]`.
+- String interpolation: `"hi {name}"`. Escape literal braces with `\{` and `\}`.
+- Functions:
+  ```vela
+  /// Pure by default: pub fn without `!` forbids side effects.
+  pub fn add(a: Int, b: Int) -> Int = a + b
+
+  /// Explicit effect row + contracts (stripped in `--release`).
+  pub fn withdraw(bal: Int, amt: Int) -> Int ! Log
+      requires amt > 0
+      ensures r => r >= 0
+  :
+      Log.info("withdraw {amt}")
+      bal - amt
+  ```
+- Algebraic data types & records:
+  ```vela
+  type UserId = distinct Int
+
+  type Status:
+      Pending
+      Done(at_ms: Int)
+
+  type Account:
+      id: UserId
+      balance: Int
+
+  // Record spread update
+  let next = Account(..acc, balance: acc.balance + 10)
+  ```
+- Exhaustive pattern matching:
+  ```vela
+  match res:
+      Ok(v): v
+      Err(_): 0
+  ```
+- Option/Result unwrap & early return: `let bal = Store.get(id) ?? return Err(...)`.
+- Pipelines & lambdas: `items |> filter(x => x > 0) |> map(x => x * 2)`.
+- Loops: `for x in xs:` and `while cond:`.
+- Effects & handlers:
+  ```vela
+  effect Store[K, V]:
+      fn get(key: K) -> Option[V]
+      fn put(key: K, val: V) -> Unit
+
+  let out = handle charge(UserId(1), 40):
+      Store.get(k) => resume(db.get(k))
+      Store.put(k, v) =>
+          db = db.insert(k, v)
+          resume(())
+  ```
+  - Private `fn`s infer effects automatically.
+  - `pub fn`s default to **pure**; omit `! {...}` and the compiler prints the exact annotation to add.
+  - Multi-shot `resume(...)` (calling `resume` more than once or in a loop) works on the VM (`vela run`) and emits `E0501` in the native C99 backend (`vela build`).
+- Structured concurrency (no `async`/`await` coloring):
+  ```vela
+  let combined = scope s:
+      let t1 = s.spawn(() => work(left))
+      let t2 = s.spawn(() => work(right))
+      t1.join() + t2.join()
+  ```
+  Mutable variables captured across `s.spawn(...)` are rejected at compile time (`E0330`).
+- Inline tests:
+  ```vela
+  test "description":
+      assert_eq(add(2, 3), 5)
+  ```
+
+## Standard Library Modules (`import std/<name>.{...}`)
+
+`prelude` (auto-imported), `args`, `env`, `fs`, `io`, `iter`, `json`, `list`, `map`, `math`, `rand`, `set`, `string`, `test`, `time`.
+
+## Important Limitations to Know
+
+- Multi-shot continuations are VM-only (`vela run`); C99 native (`vela build`) supports tail-resumptive (evidence passing) and aborting (`setjmp`/`longjmp`) handlers.
+- Aborting `longjmp` handlers do not run intermediate C local RC epilogues (tail-resumptive and normal control flow are 0-byte leak-free under LeakSanitizer).
+- Check `docs/SPEC.md` for formal EBNF grammar and `docs/STDLIB.md` for exact module signatures.
+
+## Verification Loop for Agents
+
+1. Run `vela fmt file.vela`
+2. Run `vela check file.vela`
+3. Run `vela test file.vela` (cached; fast incremental re-runs)
+4. Run `vela build file.vela --release` if targeting native C99

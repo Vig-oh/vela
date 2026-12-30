@@ -1,0 +1,62 @@
+/// Head-to-head benchmark suite matching tests/bench/vs_rust/bench.rs.
+/// Run both via: bash tests/bench/vs_rust/run_vs_rust.sh
+
+fn fib(n: Int) -> Int:
+    if n <= 1: n
+    else: fib(n - 1) + fib(n - 2)
+
+fn count_primes(limit: Int) -> Int:
+    let mut count = 0
+    let mut n = 2
+    while n < limit:
+        let mut is_prime = true
+        let mut d = 2
+        while d * d <= n:
+            if n % d == 0:
+                is_prime = false
+                break
+            d += 1
+        if is_prime:
+            count += 1
+        n += 1
+    count
+
+fn main():
+    let t0 = Clock.now_ms()
+    let f = fib(38)
+    let t1 = Clock.now_ms()
+
+    let p = count_primes(200000)
+    let t2 = Clock.now_ms()
+
+    let mut s = ""
+    let mut i = 0
+    while i < 200000:
+        s = s + "a"
+        i += 1
+    let t3 = Clock.now_ms()
+
+    let mut m: Map[Int, Int] = {}
+    i = 0
+    while i < 50000:
+        m = m.insert(i, i * 3)
+        i += 1
+    let mut sum = 0
+    i = 0
+    while i < 50000:
+        sum += m.get(i) ?? 0
+        i += 1
+    let t4 = Clock.now_ms()
+
+    let mut xs: List[Int] = []
+    i = 0
+    while i < 500000:
+        xs = xs.push(i)
+        i += 1
+    let t5 = Clock.now_ms()
+
+    println("fib={f} ({t1 - t0}ms)")
+    println("primes={p} ({t2 - t1}ms)")
+    println("str={s.len()} ({t3 - t2}ms)")
+    println("map={sum} ({t4 - t3}ms)")
+    println("list={xs.len()} ({t5 - t4}ms)")

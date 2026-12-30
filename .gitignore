@@ -17,3 +17,8 @@ coverage.out
 *~
 .vscode-test/
 node_modules/
+
+# Generated browser playground WASM artifacts (built by CI)
+web/playground/vela.wasm
+web/playground/wasm_exec.js
+

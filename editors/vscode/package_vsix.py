@@ -23,6 +23,7 @@ CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".json" ContentType="application/json"/>
   <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".md" ContentType="text/markdown"/>
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
 </Types>
 """
@@ -34,6 +35,7 @@ MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
     <DisplayName>{display}</DisplayName>
     <Description xml:space="preserve">{desc}</Description>
     <Categories>Programming Languages</Categories>
+    <Icon>extension/icon.png</Icon>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{engine}"/>
     </Properties>
@@ -45,6 +47,7 @@ MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png" Addressable="true"/>
   </Assets>
 </PackageManifest>
 """
@@ -54,6 +57,7 @@ FILES = [
     "language-configuration.json",
     "extension.js",
     "README.md",
+    "icon.png",
     "syntaxes/vela.tmLanguage.json",
 ]
 

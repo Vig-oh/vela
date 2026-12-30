@@ -7,7 +7,11 @@
 [![Backend](https://img.shields.io/badge/native%20backend-C99%20%2B%20GCC-A8B9CC)](internal/codegen/c/codegen.go)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**Vela** (`.vela`) is a statically typed, expression-oriented, indentation-clean programming language built around one cohesive goal: **write code that reads like pseudocode, while letting the compiler rule out whole classes of bugs — with a complete single-binary toolchain out of the box.**
+**[▶ Try Vela in the Browser Playground (WASM, zero install)](https://vig-oh.github.io/vela/)** · [Guided Tour](docs/TOUR.md) · [How Vela Compares](docs/COMPARISON.md) · [`llms.txt`](llms.txt)
+
+**Vela** (`.vela`, `github.com/Vig-oh/vela` — distinct from `go-vela/vela`) is a statically typed, expression-oriented, indentation-clean language that pairs readable syntax and algebraic effects with a complete single-binary toolchain.
+
+![Vela terminal demo: 8-Queens multi-shot algebraic effects, incremental C99 builds, and cached tests](assets/demo.svg)
 
 ---
 
@@ -100,14 +104,17 @@ Measured locally on Linux `x86_64` (Go 1.26.1, GCC 13.3.0, `rustc 1.101.0`):
 | `concurrent_wordfreq.vela` | `4,099ms` | `1,574ms` | **`14ms`** |
 
 ### Head-to-head vs Rust (`-C opt-level=3`, median of 3 runs)
+
+Reproduce locally with `bash tests/bench/vs_rust/run_vs_rust.sh` ([`bench.vela`](tests/bench/vs_rust/bench.vela) vs [`bench.rs`](tests/bench/vs_rust/bench.rs), output parity verified):
+
 | Benchmark | Vela v1.3 (`-O3`) | Rust (`-C opt-level=3`) | Notes |
 | :--- | :---: | :---: | :--- |
-| Recursive `fib(38)` (`39,088,169`) | **`173ms`** | `212ms` | Vela faster (unboxed C99 `vfu_*`) |
-| Count primes `< 200,000` (`17,984`) | **`60ms`** | `61ms` | Tie |
-| 200,000 string appends (`s = s + "a"`) | `2ms` | **`0ms`** | Linear in both (Perceus FBIP reuse) |
-| 50,000 map inserts + 50,000 lookups | `14ms` | **`6ms`** | `mix64` + `int32_t` buckets vs Rust `HashMap` |
-| 500,000 list pushes | `13ms` | **`4ms`** | Inline `vela_list_push_int_own` vs raw `Vec<i64>` |
-| Binary size (unstripped) | **`72 KB`** | `4.5 MB` | ~62× smaller native binary |
+| Recursive `fib(38)` (`39,088,169`) | **`153ms`** | `207ms` | Vela faster (unboxed C99 `vfu_*`) |
+| Count primes `< 200,000` (`17,984`) | **`51ms`** | `52ms` | Tie |
+| 200,000 string appends (`s = s + "a"`) | `5ms` | **`0ms`** | Linear in both (Perceus FBIP reuse) |
+| 50,000 map inserts + 50,000 lookups | `22ms` | **`13ms`** | `mix64` + `int32_t` buckets vs Rust `HashMap` |
+| 500,000 list pushes | `15ms` | **`5ms`** | Inline `vela_list_push_int_own` vs raw `Vec<i64>` |
+| Binary size (unstripped) | **`84 KB`** | `4.5 MB` | ~54× smaller native binary |
 
 *Pure monomorphic `Int`/`Float`/`Bool` functions are automatically lowered to unboxed C99 fast paths (`vfu_*`) while keeping `VelaVal` as the general polymorphic fallback. Pure `fib(28)` on the VM uses a flat locals slab (`126 KB / 122 allocs`, down from `189 MB / 2,057,055 allocs`).*
 
@@ -115,12 +122,22 @@ Measured locally on Linux `x86_64` (Go 1.26.1, GCC 13.3.0, `rustc 1.101.0`):
 
 ## Quick Start
 
-### Prerequisites
+### Option 1: Try in Your Browser (Zero Install)
+Open the **[Vela WebAssembly Playground](https://vig-oh.github.io/vela/)** — runs the pure-Go bytecode VM client-side with preloaded `8-Queens`, effect DI mocking, contracts, JSON parser, formatter, and bytecode disassembly.
+
+### Option 2: Prebuilt Binary (Linux & macOS)
+```bash
+curl -fsSL https://raw.githubusercontent.com/Vig-oh/vela/main/scripts/install.sh | sh
+```
+*(No Go required for `run`, `check`, `fmt`, `test`, `repl`, `disasm`, or `lsp`; `vela build` uses GCC. SHA-256 verified against `SHA256SUMS.txt` once release assets are attached.)*
+
+### Option 3: Build from Source
+
+#### Prerequisites
 - **Go 1.26+**
 - **GCC** (for `vela build` native binaries)
 - **Python 3** (optional, to package the `.vsix` VS Code extension)
 
-### Build & Install
 ```bash
 git clone https://github.com/Vig-oh/vela.git
 cd vela
@@ -195,10 +212,12 @@ Read the full breakdown in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 ## Documentation
 
 - [Guided Tour (`docs/TOUR.md`)](docs/TOUR.md) — Hello World, loops, timers, ADTs, algebraic effects, concurrency
+- [How Vela Compares (`docs/COMPARISON.md`)](docs/COMPARISON.md) — Objective comparison vs Koka, Effekt, Gleam, Python, and Rust
 - [Language Specification (`docs/SPEC.md`)](docs/SPEC.md) — Formal EBNF grammar, precedence, effect rows, memory model
 - [Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) — Compiler pipeline, VM continuations, C99 RC/FBIP runtime
 - [Standard Library (`docs/STDLIB.md`)](docs/STDLIB.md) — All 15 embedded `std/*.vela` modules
 - [CLI & VS Code Extension (`docs/CLI_AND_EDITOR.md`)](docs/CLI_AND_EDITOR.md) — Command reference and editor setup
+- [Agent Reference (`llms.txt`)](llms.txt) — Concise syntax, effect rows, and CLI loop for coding agents
 - [Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md) & [Changelog (`CHANGELOG.md`)](CHANGELOG.md)
 
 ---
@@ -211,12 +230,19 @@ make check-all
 ./vela test std/ examples/
 make diff-test
 make asan-test   # Full ASan + LeakSanitizer (0 bytes leaked) + UBSan
+bash tests/bench/vs_rust/run_vs_rust.sh
 ```
 
 ### Current Known Limitations (Honest Notes)
 - **Multi-shot continuations:** Supported natively on the Vela VM (`vela run`); the C99 native backend targets tail-resumptive (evidence passing) and aborting (`setjmp`/`longjmp`) handlers and emits `E0501` clearly for multi-shot handlers (including `resume` inside loops).
 - **Aborting `longjmp` cleanup:** Non-resuming abort handlers (`setjmp`/`longjmp`) unwind past intermediate C frames without running their local RC epilogues; tail-resumptive handlers and normal control flow are 100% leak-free under LeakSanitizer.
-- **`@extern("c", ...)` & `@derive`:** Parsed and type-gated (`! FFI`), with full native emission and trait `impl` completeness checks queued for `v1.2`.
+- **`@extern("c", ...)` & `@derive`:** Parsed and type-gated (`! FFI`); full native C emission and trait `impl` completeness checks remain on the post-`v1.3` roadmap.
+
+---
+
+## Origin & Credits
+
+Vela started as a year-end experiment asking *"what would an AI's dream programming language look like?"* — and kept going past a sketch into a tested, sanitized, dual-backend toolchain with reproducible benchmarks and a browser playground. Its incremental cache layout is inspired by [`anomalyco/blood`](https://github.com/anomalyco/blood), and its RC/FBIP reuse ideas draw from Koka's Perceus model.
 
 ---
 
